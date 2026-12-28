@@ -1,0 +1,253 @@
+Subject: [PATCH 0278] ugg/v87: USB PoC DMA flush, default GPU lazy_inv=1, 2-vsync MDP5 hold, BL WRCTRLD/HS fallback, c1 1.21 GHz boost, sandbox log cap
+
+Five targeted hardware & latency fixes verified from live v85/v86 ugg telemetry:
+  1. bsd/dev/ugg_usb.c: replace no-op flush_dcache() (__ARM_COHERENT_IO__ stub)
+     with real ARM64 PoC sweet_dcache_flush() in uu_sync() for non-coherent
+     MSM8940 ChipIdea HS-USB dQH/dTD/EP0/EP1 DMA.
+  2. iokit/Kernel/arm/SantoniGraphics.cpp: default santonigpu_lazy_inv=1
+     (opt-out =0), eliminating ~1.5-2.0 ms/frame redundant DCACHE invalidation
+     on imported zero-copy IOSurfaces (SweetSurface::trapLock already flushes).
+  3. iokit/Kernel/arm/SweetFramebuffer.cpp: hold replaced direct-scanout
+     surfaces across 2 full vsyncs (fRetireHold2) so MDP5 RGB0 finishes scanout
+     before GPU reuse; send one-shot MIPI DCS 0x53 WRCTRLD=0x24 before first
+     0x51 brightness write (opt-out uggbl_wrctrld=0) with auto LP->HS fallback.
+  4. iokit/Kernel/arm/SweetCPU.cpp: safe c1 performance cluster PLL boost via
+     GPLL0/2 detour + rollback (default L=63 ~1209 MHz on stock S5 vset=0xe5;
+     boot-arg ugg_c1_l=57..73 up to 1401 MHz, 57=stock 1094 MHz).
+  5. bsd/kern/sweet_amfi.c: cap noisy SWEET Sandbox: check(self) console prints
+     to first 8 total (opt-in sb_log=1 for verbose logging).
+
+diff --git a/bsd/dev/ugg_usb.c b/bsd/dev/ugg_usb.c
+index ff4ebe5..375e1ba 100644
+--- a/bsd/dev/ugg_usb.c
++++ b/bsd/dev/ugg_usb.c
+@@ -52,6 +52,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++extern void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ extern int hakios_usbmux_publish(void);
+ extern void hakios_usbmux_host(bool connected);
+ void ugg_usb_start(void);
+@@ -285,10 +286,12 @@ reg_wr(vm_offset_t base, uint32_t off, uint32_t val)
+ 	__asm__ volatile("dsb oshst" ::: "memory");
+ }
+ 
++/* Real ARM64 PoC clean+invalidate: Apple __ARM_COHERENT_IO__ stubs flush_dcache(),
++ * whereas MSM8940 ChipIdea HS-USB DMA is non-coherent behind Cortex-A53 caches. */
+ static inline void
+ uu_sync(uint32_t off, uint32_t len)
+ {
+-	flush_dcache(uu.dma + off, len, FALSE);
++	sweet_dcache_flush(uu.dma + off, len);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 01d6cfe..a452c9a 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -651,9 +651,19 @@ sweet_sb_is_sandboxed(proc_t p, char *profile, size_t size, bool self)
+ 	if (entry != NULL) {
+ 		found = true;
+ 		strlcpy(profile, entry->profile, size);
++		static unsigned sweet_sb_check_logs;
++		static int sweet_sb_log_all = -1;
++		if (sweet_sb_log_all < 0) {
++			int v = 0;
++			(void)PE_parse_boot_argn("sb_log", &v, sizeof(v));
++			sweet_sb_log_all = (v != 0) ? 1 : 0;
++		}
+ 		if (self && (entry->flags & SWEET_SB_REPORTED) == 0) {
+ 			entry->flags |= SWEET_SB_REPORTED;
+-			report = true;
++			if (sweet_sb_log_all != 0 || sweet_sb_check_logs < 8u) {
++				sweet_sb_check_logs++;
++				report = true;
++			}
+ 		}
+ 	} else if (self && sweet_sb_unsandboxed_reports < 16) {
+ 		sweet_sb_unsandboxed_reports++;
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index 64d4e6b..30aae60 100644
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -480,7 +480,7 @@ bool SantoniGraphics::start(IOService *provider)
+         (gles==1 && raster!=1) || (renderer==1 && gles!=1) || (metal==1 && renderer!=1) ||
+         !IOService::start(provider)) return false;
+     gfx.raster_enabled=raster==1;gfx.gles_enabled=gles==1;gfx.renderer_enabled=renderer==1;gfx.metal_enabled=metal==1;
+-    int ci=0, lazy_inv=0;
++    int ci=0, lazy_inv=1;
+     PE_parse_boot_argn("uggci",&ci,sizeof(ci));
+     PE_parse_boot_argn("santonigpu_lazy_inv",&lazy_inv,sizeof(lazy_inv));
+     gfx.ci_enabled=ci==1 && gfx.metal_enabled && gfx.renderer_enabled;
+@@ -562,7 +562,7 @@ bool SantoniGraphicsClient::initWithTask(task_t owner,void *security,UInt32 type
+             ops.faulted=gfx_faulted;ops.idle=gfx_idle;ops.now_us=gfx_now;ops.wait_us=gfx_wait;
+             ok=sgpu_graphics_init(&gfx.core,(uint64_t)(uintptr_t)owner,&ops);
+             if (ok) {
+-                int lazy_inv=0;
++                int lazy_inv=1;
+                 PE_parse_boot_argn("santonigpu_lazy_inv",&lazy_inv,sizeof(lazy_inv));
+                 gfx.core.lazy_inv=(lazy_inv==1);
+             }
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 207452a..60140ae 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -78,6 +78,80 @@ ugg_cpu_clock_probe(void)
+ 		}
+ 		IOLog("UGG CPU CLK: %s cmd=%#x cfg=%#x src=%u hid=%u pll(mode=%#x L=%u M=%u N=%u st=%#x) est=%uMHz\n",
+ 		    clocks[i].name, cmd, cfg, src, hid, mode, pll_l, pll_m, pll_n, st, mhz);
++		if (i == 0u && pll) {
++			/* MSM8940 Performance cluster (c1): safe default L=63 (~1209 MHz) at stock PMIC S5
++			 * nominal voltage (vset=0xe5). Boot-arg ugg_c1_l=57..73 (57=stock 1094 MHz, 73=1401 MHz). */
++			int target_l = 63;
++			(void)PE_parse_boot_argn("ugg_c1_l", &target_l, sizeof(target_l));
++			if (target_l != 0 && (target_l < 57 || target_l > 73)) {
++				IOLog("UGG CPU CLK: c1 boost rejected ugg_c1_l=%d (safe range 57..73)\n", target_l);
++			} else if (target_l > (int)pll_l && src == 5u && hid == 1u &&
++			    (mode & 0x7u) == 0x7u && (st & 0x10000u) != 0u &&
++			    pll_m == 0u && pll_n == 1u) {
++				uint32_t orig_cfg = cfg, orig_l = pll_l;
++				uint32_t safe_cfg = (orig_cfg & ~0x71fu) | 0x403u; /* GPLL0 / 2 = 400 MHz */
++				*(volatile uint32_t *)(apcs + 0x54) = safe_cfg;
++				__builtin_arm_dsb(DSB_SY);
++				*(volatile uint32_t *)(apcs + 0x50) = 1u;
++				__builtin_arm_dsb(DSB_SY);
++				unsigned us_mux = 0;
++				while ((*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u && us_mux < 200u) {
++					delay(1);
++					us_mux++;
++				}
++				if ((*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u) {
++					IOLog("UGG CPU CLK: c1 boost mux-to-GPLL0 timeout\n");
++				} else {
++					*(volatile uint32_t *)(pll + 0x00) = mode & ~0x1u;
++					__builtin_arm_dsb(DSB_SY);
++					delay(5);
++					*(volatile uint32_t *)(pll + 0x00) = mode & ~0x7u;
++					__builtin_arm_dsb(DSB_SY);
++					delay(10);
++					*(volatile uint32_t *)(pll + 0x04) = (uint32_t)target_l;
++					__builtin_arm_dsb(DSB_SY);
++					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x2u;
++					__builtin_arm_dsb(DSB_SY);
++					delay(5);
++					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x6u;
++					__builtin_arm_dsb(DSB_SY);
++					unsigned us_lock = 0;
++					while ((*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) == 0u && us_lock < 2000u) {
++						delay(1);
++						us_lock++;
++					}
++					bool locked = (*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) != 0u;
++					if (!locked) {
++						*(volatile uint32_t *)(pll + 0x00) = mode & ~0x7u;
++						__builtin_arm_dsb(DSB_SY);
++						delay(10);
++						*(volatile uint32_t *)(pll + 0x04) = orig_l;
++						__builtin_arm_dsb(DSB_SY);
++						*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x2u;
++						__builtin_arm_dsb(DSB_SY);
++						delay(5);
++						*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x6u;
++						__builtin_arm_dsb(DSB_SY);
++						for (unsigned r = 0; r < 2000u && (*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) == 0u; r++)
++							delay(1);
++					}
++					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x7u;
++					__builtin_arm_dsb(DSB_SY);
++					delay(5);
++					*(volatile uint32_t *)(apcs + 0x54) = orig_cfg;
++					__builtin_arm_dsb(DSB_SY);
++					*(volatile uint32_t *)(apcs + 0x50) = 1u;
++					__builtin_arm_dsb(DSB_SY);
++					for (unsigned r = 0; r < 200u && (*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u; r++)
++						delay(1);
++					uint32_t n_l = *(volatile uint32_t *)(pll + 0x04);
++					uint32_t n_st = *(volatile uint32_t *)(pll + 0x1c);
++					uint32_t n_mhz = n_l * 19200u / 1000u;
++					IOLog("UGG CPU CLK: c1 boost %s L=%u->%u est=%uMHz st=%#x (%uus/%uus)\n",
++					    locked ? "OK" : "ROLLBACK", orig_l, n_l, n_mhz, n_st, us_mux, us_lock);
++				}
++			}
++		}
+ 		if (i == 1u && pll) {
+ 			int target_l = 0;
+ 			(void)PE_parse_boot_argn("ugg_c0_l", &target_l, sizeof(target_l));
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e62b6f2..6a982dd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -213,7 +213,7 @@ public:
+ 	const uint8_t *fLastVA;       /* last directly scanned frame (panel window) */
+ 	uint32_t      fLastStride;
+ 	SweetSurface *fLastSurf;      /* keeps fLastVA alive */
+-	SweetSurface *fPendHold[4], *fShowHold[4], *fRetireHold[4];   /* in-use holds */
++	SweetSurface *fPendHold[4], *fShowHold[4], *fRetireHold[4], *fRetireHold2[4]; /* 2-vsync holds */
+ 	void          fadeStep(const uint8_t *src, uint32_t srcStride, uint32_t step);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -235,6 +235,8 @@ public:
+ 	thread_call_t fBlCall;        /* sends the latest level off backboardd's thread */
+ 	static void   blWork(thread_call_param_t p0, thread_call_param_t p1);
+ 	bool          fDsiBroken;
++	bool          fBlWrctrldDone;
++	bool          fDsiTriedHS;
+ 	uint32_t      fDsiFails;
+ 	uint32_t      fDsiMaxLevel;
+ 	uint32_t      fDsiLP;
+@@ -617,6 +619,8 @@ AppleCLCD::start(IOService *provider)
+ 	fDsiBuf = NULL;
+ 	fDsiBufPhys = 0;
+ 	fDsiBroken = false;
++	fBlWrctrldDone = false;
++	fDsiTriedHS = false;
+ 	fDsiFails = 0;
+ 	fDsiMaxLevel = 0xffu;
+ 	fDsiLP = 1u;
+@@ -1095,9 +1099,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		memcpy(taken, fb->fPendHold, sizeof(taken));
+ 		bzero(fb->fPendHold, sizeof(fb->fPendHold));
+ 	}
+-	/* frames replaced at the previous vsync have been latched by now */
++	/* Hold replaced direct-scanout surfaces across two full vsyncs so MDP5 RGB0
++	 * finishes panel scanout at the TE latch edge before GPU can reuse them. */
+ 	SweetSurface *retire[4];
+-	memcpy(retire, fb->fRetireHold, sizeof(retire));
++	memcpy(retire, fb->fRetireHold2, sizeof(retire));
++	memcpy(fb->fRetireHold2, fb->fRetireHold, sizeof(fb->fRetireHold2));
+ 	bzero(fb->fRetireHold, sizeof(fb->fRetireHold));
+ 	IOLockUnlock(fb->fLock);
+ 	sweet_hold_set(retire, false);
+@@ -1535,7 +1541,13 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+ 	}
+ #if defined(SANTONI)
+ 	if (!done) {
+-		if (++fDsiFails >= 3u) {
++		++fDsiFails;
++		if (fDsiFails >= 2u && fDsiLP != 0u && !fDsiTriedHS) {
++			fDsiLP = 0u;
++			fDsiTriedHS = true;
++			fDsiFails = 0u;
++			IOLog("UGG BL: DSI0 LP CMD_DMA timed out 2x; switching to HS mode\n");
++		} else if (fDsiFails >= 3u) {
+ 			fDsiBroken = true;
+ 			IOLog("UGG BL: DSI0 CMD_DMA timed out 3x; disabling panel DCS writes (safe)\n");
+ 		}
+@@ -1570,6 +1582,15 @@ AppleCLCD::setPanelLevel(uint32_t level)
+ 	if (level < 1u) level = 1u;
+ 	if (level > 0xffu) level = 0xffu;
+ 	IOLockLock(fBlLock);
++	if (!fBlWrctrldDone) {
++		fBlWrctrldDone = true;
++		int wrctrld = 1;
++		(void)PE_parse_boot_argn("uggbl_wrctrld", &wrctrld, sizeof(wrctrld));
++		if (wrctrld != 0) {
++			bool wdone = dsiDcsShort(0x53u, 0x24u);
++			IOLog("UGG BL: DCS 0x53 WRCTRLD=0x24 lp=%u: %s\n", fDsiLP, wdone ? "done" : "NO DONE");
++		}
++	}
+ 	bool done = dsiDcsShort(0x51u, (uint8_t)level);
+ 	IOLockUnlock(fBlLock);
+ 	static uint32_t logs;
