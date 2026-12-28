@@ -1209,15 +1209,18 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 index 928ecc9..89e4878 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -67,6 +67,7 @@ sweet_hold_set(SweetSurface **set, bool on)
+@@ -67,6 +67,10 @@ sweet_hold_set(SweetSurface **set, bool on)
  	}
  }
  class AppleCLCD;
 +class AppleARMBacklight;
  static AppleCLCD *sweet_cons_fb;
++#if defined(SANTONI)
++static AppleCLCD *gUggBLFB;
++#endif
  static void sweet_cons_show(void);
  class OSDictionary;
-@@ -230,7 +231,17 @@ public:
+@@ -230,7 +234,17 @@ public:
  	void          publishTimingElements(uint32_t hz);
  	thread_call_t fBlCall;        /* sends the latest level off backboardd's thread */
  	static void   blWork(thread_call_param_t p0, thread_call_param_t p1);
@@ -1235,7 +1238,7 @@ index 928ecc9..89e4878 100644
  	bool          dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len);
  	void          setPanelOn(bool on);
  	void          setPanelLevel(uint32_t level);
-@@ -259,7 +270,13 @@ class AppleARMBacklight : public IOService {
+@@ -259,7 +273,13 @@ class AppleARMBacklight : public IOService {
  	OSDeclareDefaultStructors(AppleARMBacklight);
  public:
  	AppleCLCD *fFB;
@@ -1250,7 +1253,7 @@ index 928ecc9..89e4878 100644
  };
  
  OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
-@@ -592,6 +609,95 @@ AppleCLCD::start(IOService *provider)
+@@ -592,6 +612,95 @@ AppleCLCD::start(IOService *provider)
  			OSSafeReleaseNULL(fCons);
  		}
  	}
@@ -1346,7 +1349,7 @@ index 928ecc9..89e4878 100644
  #endif /* !SANTONI */
  	/* Santoni's native 720p frame is smaller than the old 1080p bring-up. */
  #if defined(SANTONI)
-@@ -709,6 +815,9 @@ AppleCLCD::start(IOService *provider)
+@@ -709,6 +818,9 @@ AppleCLCD::start(IOService *provider)
  			}
  		}
  	}
@@ -1356,13 +1359,12 @@ index 928ecc9..89e4878 100644
  #endif
  	registerService();
  	IOLog("SWEET FB: AppleCLCD %ux%u panel stride %u %u-bpp at 0x%llx, frame stride %u, "
-@@ -730,6 +839,30 @@ static int gSweetAutolockSeconds;
+@@ -730,6 +842,29 @@ static int gSweetAutolockSeconds;
  SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "HakiOS/UGG compatibility sysctls");
  SYSCTL_INT(_kern_hakios, OID_AUTO, autolock, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
      &gSweetAutolockSeconds, 0, "Auto-lock idle timeout in seconds (0: never)");
 +SYSCTL_NODE(_kern, OID_AUTO, ugg, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "UGG runtime controls");
 +#if defined(SANTONI)
-+static AppleCLCD *gUggBLFB;
 +static int
 +ugg_bl_level_sysctl SYSCTL_HANDLER_ARGS
 +{
@@ -1387,7 +1389,7 @@ index 928ecc9..89e4878 100644
  
  static void
  sweet_dict_set_u32(OSDictionary *dict, const char *key, uint64_t val)
-@@ -900,7 +1033,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -900,7 +1035,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		 * topaz: fade in cached memory and flip whole frames to the MDP.
  		 * Fading the uncached boot framebuffer in place crawled down the panel.
  		 */
@@ -1396,7 +1398,7 @@ index 928ecc9..89e4878 100644
  			/* the panel is dark (DCS 0x51 0); keep the last frame */
  			IOLockUnlock(fb->fLock);
  			sweet_schedule_vsync(fb, sender);
-@@ -1328,10 +1461,21 @@ AppleCLCD::dsiDcsLong(const uint8_t *payload, uint32_t len)
+@@ -1328,10 +1463,21 @@ AppleCLCD::dsiDcsLong(const uint8_t *payload, uint32_t len)
  	return dsiSend(hdr, payload, len);
  }
  
@@ -1419,7 +1421,7 @@ index 928ecc9..89e4878 100644
  		return false;
  	}
  	uint8_t *p = (uint8_t *)fDsiBuf->getBytesNoCopy();
-@@ -1346,27 +1490,57 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+@@ -1346,27 +1492,57 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
  	if ((trig & 7) != 4) {
  		dsi_wr(fDsi, 0x084, (trig & ~7u) | 4);  /* DMA trigger: software */
  	}
@@ -1478,7 +1480,7 @@ index 928ecc9..89e4878 100644
  	return done;
  }
  
-@@ -1374,6 +1548,9 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+@@ -1374,6 +1550,9 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
  void
  AppleCLCD::setPanelOn(bool on)
  {
@@ -1488,7 +1490,7 @@ index 928ecc9..89e4878 100644
  	uint8_t hdr[4] = { (uint8_t)(on ? 0x29 : 0x28), 0, 0x05, 0x80 };
  	IOLockLock(fBlLock);
  	bool done = dsiSend(hdr, NULL, 0);
-@@ -1384,6 +1561,21 @@ AppleCLCD::setPanelOn(bool on)
+@@ -1384,6 +1563,21 @@ AppleCLCD::setPanelOn(bool on)
  void
  AppleCLCD::setPanelLevel(uint32_t level)
  {
@@ -1510,7 +1512,7 @@ index 928ecc9..89e4878 100644
  	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
  	IOLockLock(fBlLock);
  	bool done = dsiDcsLong(cmd, sizeof(cmd));
-@@ -1392,6 +1584,44 @@ AppleCLCD::setPanelLevel(uint32_t level)
+@@ -1392,6 +1586,44 @@ AppleCLCD::setPanelLevel(uint32_t level)
  	if (logs++ < 8 || !done) {
  		IOLog("SWEET FB: panel level %#x: %s\n", level, done ? "done" : "NO DONE");
  	}
@@ -1555,7 +1557,7 @@ index 928ecc9..89e4878 100644
  }
  
  /*
-@@ -1410,6 +1640,13 @@ AppleCLCD::setProperties(OSObject *properties)
+@@ -1410,6 +1642,13 @@ AppleCLCD::setProperties(OSObject *properties)
  	}
  	uint64_t v = n->unsigned64BitValue();
  	setProperty("IOMFBBrightnessLevel", v, 32);
@@ -1569,7 +1571,7 @@ index 928ecc9..89e4878 100644
  	/* 0..SWEET_FB_MAX_NITS nits -> DBV 1..0x7ff */
  	uint64_t level = (v * 0x7ffull) / ((uint64_t)SWEET_FB_MAX_NITS << 16);
  	if (level > 0x7ff) {
-@@ -1421,14 +1658,10 @@ AppleCLCD::setProperties(OSObject *properties)
+@@ -1421,14 +1660,10 @@ AppleCLCD::setProperties(OSObject *properties)
  	IOLockLock(fLock);
  	fBlLevel = (uint32_t)level;
  	IOLockUnlock(fLock);
@@ -1585,7 +1587,7 @@ index 928ecc9..89e4878 100644
  	return kIOReturnSuccess;
  }
  
-@@ -1466,18 +1699,93 @@ sweet_bl_log(const char *who, OSDictionary *d)
+@@ -1466,18 +1701,93 @@ sweet_bl_log(const char *who, OSDictionary *d)
  	OSSafeReleaseNULL(it);
  }
  
@@ -1683,7 +1685,7 @@ index 928ecc9..89e4878 100644
  		}
  		OSNumber *nn = OSNumber::withNumber(v, 64);
  		m->setObject("IOMFBBrightnessLevel", nn);
-@@ -1486,6 +1794,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
+@@ -1486,6 +1796,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
  		m->release();
  		setProperty("brightness-nits", n);
  	}
@@ -1691,7 +1693,7 @@ index 928ecc9..89e4878 100644
  	return kIOReturnSuccess;
  }
  
-@@ -2224,7 +2533,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -2224,7 +2535,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			}
  			uint32_t level = fFB->fBlLevel;
  			IOLockUnlock(fFB->fLock);

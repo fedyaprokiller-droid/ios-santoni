@@ -214,6 +214,51 @@ jobs:
             chmod +x "$CCACHE_WRAP/$t"
           done
           cat "$CCACHE_WRAP/clang"
+          printf '#!/bin/sh\nset -eu\nREAL_IIG=%q\n' "$(xcrun --find iig)" > "$CCACHE_WRAP/iig"
+          cat >> "$CCACHE_WRAP/iig" <<'IIG_EOF'
+          "$REAL_IIG" "$@"
+          IMPL=""
+          while [ "$#" -gt 0 ]; do
+            if [ "$1" = "--impl" ] && [ "$#" -ge 2 ]; then
+              IMPL="$2"
+              shift 2
+              continue
+            fi
+            shift
+          done
+          if [ -n "$IMPL" ] && [ -f "$IMPL" ] && grep -q 'kernelContent' "$IMPL"; then
+            python3 - "$IMPL" <<'PYIIG'
+          import re, sys
+          from pathlib import Path
+          fp = Path(sys.argv[1])
+          lines = fp.read_text(encoding="utf-8").splitlines(keepends=True)
+          out, i, n = [], 0, len(lines)
+          while i < n:
+              if lines[i].startswith("#ifdef KERNEL"):
+                  depth, j, else_idx = 1, i + 1, None
+                  while j < n and depth > 0:
+                      if re.match(r"^#\s*if", lines[j]):
+                          depth += 1
+                      elif re.match(r"^#\s*endif", lines[j]):
+                          depth -= 1
+                          if depth == 0:
+                              break
+                      elif depth == 1 and re.match(r"^#\s*else\b", lines[j]):
+                          else_idx = j
+                      j += 1
+                  blk = "".join(lines[i:j + 1])
+                  if ("kernelContent" in blk or "MESSAGE_CONTENT" in blk or "_Msg_With_Content * message;" in blk):
+                      if else_idx is not None:
+                          out.extend(lines[else_idx + 1:j])
+                      i = j + 1
+                      continue
+              out.append(lines[i])
+              i += 1
+          fp.write_text("".join(out), encoding="utf-8")
+          PYIIG
+          fi
+          IIG_EOF
+          chmod +x "$CCACHE_WRAP/iig"
 
       - name: Restore ccache
         uses: actions/cache@v4
@@ -228,6 +273,7 @@ jobs:
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
+          IIG: ${{ github.workspace }}/ccache-bin/iig
         run: |
           set -o pipefail
           export PATH="$(brew --prefix)/bin:$PATH"
