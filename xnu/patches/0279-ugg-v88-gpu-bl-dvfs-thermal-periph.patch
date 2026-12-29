@@ -1,0 +1,1345 @@
+Subject: [PATCH 0279] ugg/v88: GPU mip-slice raster fix, VBlank-synced debounced backlight, dynamic CPU DVFS + TSENS thermal guard, JEITA 2A DCP fast charge, vibrator/torch/AW2013 LED
+
+Six hardware & stability fixes verified from live v87 telemetry & ugg-pristine.dtb:
+  1. bsd/dev/santoni_gpu_raster.c: validate active 2D render slice pitch*(bottom+1)
+     for Color MRT (0xe155), Depth (0xe1b3), and Stencil (0xe1c2) so Freedreno
+     mip-level >= 1 rendering (e.g. frosted-glass blur pyramids & game mipmaps)
+     no longer fails BO bounds checks with full-mipchain layer_size.
+  2. iokit/Kernel/arm/SweetFramebuffer.cpp: default uggbl_wrctrld=0 (UGG panel
+     accepts DCS 0x51 natively), sync DSI0 BLLP writes to MDP5 INTF1 vertical
+     blanking (0x01a6b8b0), remove mid-stream LP->HS flip, and debounce slider
+     drags to 33 ms with coalescing so brightness never crashes or hangs DSI.
+  3. iokit/Kernel/arm/SweetCPU.cpp: add read-only MSM8940 TSENS v1 monitor
+     (SROT 0x4a8000, TM 0x4a9000, QFPROM 0xa4000 factory calibration) and dynamic
+     CPU DVFS + thermal guard (c1 806..1305 MHz, c0 768..1094 MHz, opt-out
+     ugg_dvfs=0, burst cap ugg_c1_max=57..73) driven by touch/UI/GPU activity
+     and die+battery temperatures; expose kern.ugg.{temp_c,batt_temp_c,cpu_mhz,c0_mhz,dvfs_cap_l}.
+  4. iokit/Kernel/arm/SweetBattery.cpp + bsd/dev/santoni_sdhci.c: add strictly
+     guarded BQ25601 write (0x6B REG00/REG02 only) for JEITA-bounded 2.0A DCP
+     wall fast charging (15..42 C -> 2000/1980 mA, cool/warm -> 1000/900 mA,
+     opt-out ugg_fastchg=0) and export live battery temp to DVFS thermal guard.
+  5. iokit/Kernel/arm/SantoniGraphics.cpp: export GPU activity counter for DVFS
+     and log process name on submit rejections.
+  6. bsd/dev/santoni_sdhci.c: add UGG hardware peripherals (opt-out ugg_periph=0):
+     vibrator (TLMM GPIO 9, kern.ugg.vibrate_ms with auto-off), rear/front torch
+     (GPIO 33/34 & GPIO 50, kern.ugg.torch with 10-min safety auto-off), and
+     AW2013 white LED (0x45 on GPIO 18/19, kern.ugg.led + auto charge indicator).
+
+diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+index 3937714..376d224 100644
+--- a/bsd/dev/santoni_gpu_raster.c
++++ b/bsd/dev/santoni_gpu_raster.c
+@@ -125,12 +125,17 @@ static bool SGPU_RASTER_FN sgpu_raster_check_mrt_target(struct sgpu_raster_conte
+         return sgpu_raster_fail(c,RASTER_TARGET,reg_info,c->registers[r_info],0x20u+m);
+     uint32_t bpp=sgpu_raster_rb_fmt_bpp(c->registers[r_info]&0xffu);
+     uint64_t pitch=(uint64_t)c->registers[r_pitch]<<6,layer=(uint64_t)c->registers[r_apitch]<<6;
+-    uint64_t span=layer?layer:(pitch*(uint64_t)(bottom+1u));
++    uint64_t slice=pitch*(uint64_t)(bottom+1u);
++    uint64_t span=layer?layer:slice;
+     uint32_t base=c->registers[r_lo],handle=0;
+-    if(!bpp || !pitch || pitch>UINT32_MAX || !span || span>UINT32_MAX ||
+-        (base&63u) || (uint64_t)(right+1u)*bpp>pitch || pitch*(uint64_t)(bottom+1u)>span ||
+-        !sgpu_raster_owned(c,base,span,true,&handle))
+-        return sgpu_raster_fail(c,RASTER_TARGET,reg_lo,base,(uint32_t)span);
++    /* Freedreno emits full-mipchain layer_size in RB_MRT_ARRAY_PITCH even when
++     * rendering into mip level >= 1 (base = bo_va + mip_off). Validate the active
++     * 2D render slice (pitch * (bottom + 1)) against the owned RW BO. */
++    if(!bpp || !pitch || pitch>UINT32_MAX || !slice || slice>UINT32_MAX ||
++        (layer && (layer>UINT32_MAX || slice>layer)) ||
++        (base&63u) || (uint64_t)(right+1u)*bpp>pitch ||
++        !sgpu_raster_owned(c,base,slice,true,&handle))
++        return sgpu_raster_fail(c,RASTER_TARGET,reg_lo,base,(uint32_t)slice);
+     sgpu_raster_mark_written(c,handle);
+     if(set_primary) {
+         c->target_handle=handle;c->target_va=base;c->pitch=(uint32_t)pitch;c->layer_bytes=(uint32_t)span;
+@@ -184,10 +189,12 @@ static bool SGPU_RASTER_FN sgpu_raster_target(struct sgpu_raster_context *c,bool
+         uint32_t zbpp=dfmt==1u?2u:(dfmt==2u||dfmt==4u)?4u:0u;
+         uint64_t zpitch=HAVE(c,RB_DEPTH_BUFFER_PITCH)?((uint64_t)VALUE(c,RB_DEPTH_BUFFER_PITCH)<<6):0u;
+         uint64_t zlayer=HAVE(c,RB_DEPTH_BUFFER_ARRAY_PITCH)?((uint64_t)VALUE(c,RB_DEPTH_BUFFER_ARRAY_PITCH)<<6):0u;
++        uint64_t zslice=zpitch*(uint64_t)(bottom+1u);
+         uint32_t zbase=HAVE(c,RB_DEPTH_BUFFER_BASE_LO)?VALUE(c,RB_DEPTH_BUFFER_BASE_LO):0u;
+         uint32_t z_handle=0;
+-        if((z_active && (!zbpp || !zpitch || !zlayer || (uint64_t)(right+1)*zbpp>zpitch || zpitch*(bottom+1)>zlayer)) ||
+-            !zbase || !sgpu_raster_owned(c,zbase,zlayer?zlayer:4096u,true,&z_handle))
++        uint64_t zcheck=zslice?zslice:4096u;
++        if((z_active && (!zbpp || !zpitch || !zlayer || (uint64_t)(right+1)*zbpp>zpitch || zslice>zlayer)) ||
++            !zbase || !sgpu_raster_owned(c,zbase,zcheck,true,&z_handle))
+             return sgpu_raster_fail(c,RASTER_TARGET,0xe1b3,zbase,dfmt);
+         if(z_active)sgpu_raster_mark_written(c,z_handle);
+     }
+@@ -197,11 +204,13 @@ static bool SGPU_RASTER_FN sgpu_raster_target(struct sgpu_raster_context *c,bool
+     if((s_active && sep_s) || (HAVE(c,RB_STENCIL_BASE_LO) && VALUE(c,RB_STENCIL_BASE_LO))) {
+         uint64_t spitch=HAVE(c,RB_STENCIL_PITCH)?((uint64_t)VALUE(c,RB_STENCIL_PITCH)<<6):0u;
+         uint64_t slayer=HAVE(c,RB_STENCIL_ARRAY_PITCH)?((uint64_t)VALUE(c,RB_STENCIL_ARRAY_PITCH)<<6):0u;
++        uint64_t sslice=spitch*(uint64_t)(bottom+1u);
+         uint32_t sbase=HAVE(c,RB_STENCIL_BASE_LO)?VALUE(c,RB_STENCIL_BASE_LO):0u,s_handle=0;
++        uint64_t scheck=sslice?sslice:4096u;
+         if(!sbase || (HAVE(c,RB_STENCIL_BASE_HI) && VALUE(c,RB_STENCIL_BASE_HI)) ||
+-            (s_active && sep_s && (!spitch || !slayer || (uint64_t)(right+1)>spitch || spitch*(bottom+1)>slayer)) ||
+-            !sgpu_raster_owned(c,sbase,slayer?slayer:4096u,true,&s_handle))
+-            return sgpu_raster_fail(c,RASTER_TARGET,0xe1c2,sbase,(uint32_t)slayer);
++            (s_active && sep_s && (!spitch || !slayer || (uint64_t)(right+1)>spitch || sslice>slayer)) ||
++            !sgpu_raster_owned(c,sbase,scheck,true,&s_handle))
++            return sgpu_raster_fail(c,RASTER_TARGET,0xe1c2,sbase,(uint32_t)scheck);
+         if(s_active)sgpu_raster_mark_written(c,s_handle);
+     }
+ 
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index ab5079e..5876f2f 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -61,8 +61,13 @@
+ #include <sys/sysctl.h>
+ #include <sys/kauth.h>
+ #include <kern/kalloc.h>
++#include <kern/thread_call.h>
+ #include <os/atomic_private.h>
+ 
++SYSCTL_DECL(_kern_ugg);
++extern volatile uint32_t gUggTouchActivityGen;
++volatile uint32_t gUggTouchActivityGen;
++
+ static void santoni_log_start(void);
+ static void santoni_keys_start(void);
+ 
+@@ -4385,6 +4390,7 @@ out:
+ 
+ int ugg_batt_i2c_init(void);
+ int ugg_batt_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len);
++int ugg_batt_i2c_write(uint8_t addr, uint8_t reg, uint8_t val);
+ 
+ int
+ ugg_batt_i2c_init(void)
+@@ -4435,6 +4441,373 @@ ugg_batt_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len)
+ 	return rc;
+ }
+ 
++/* Guarded BQ25601 write: strictly restricted to 0x6B REG00 (IINDPM) and REG02 (ICHG). */
++int
++ugg_batt_i2c_write(uint8_t addr, uint8_t reg, uint8_t val)
++{
++	if (addr != 0x6bu || (reg != 0x00u && reg != 0x02u)) {
++		return -1;
++	}
++	lck_mtx_lock(&ugg_batt_i2c_lock);
++	if (!ugg_batt_i2c_ready || !ugg_batt_tlmm) {
++		lck_mtx_unlock(&ugg_batt_i2c_lock);
++		return -1;
++	}
++	bool ok = ugg_batt_start(ugg_batt_tlmm) &&
++	    ugg_batt_write_byte(ugg_batt_tlmm, (uint8_t)((addr << 1) | 0u)) &&
++	    ugg_batt_write_byte(ugg_batt_tlmm, reg) &&
++	    ugg_batt_write_byte(ugg_batt_tlmm, val);
++	ugg_batt_stop(ugg_batt_tlmm);
++	santoni_udelay(80);
++	lck_mtx_unlock(&ugg_batt_i2c_lock);
++	return ok ? 0 : -1;
++}
++
++/* -----------------------------------------------------------------------------
++ * UGG Hardware Peripherals (from ugg-pristine.dtb, opt-out ugg_periph=0):
++ *   - Vibrator: TLMM GPIO 9 active-high (kern.ugg.vibrate_ms, max 3000 ms)
++ *   - Rear Flashlight: TLMM GPIO 33 (flash_en=0) + GPIO 34 (flash_now=1)
++ *   - Front Flashlight: TLMM GPIO 50 (flash_now=1) (kern.ugg.torch 0..3)
++ *   - White LED: AW2013 @ 0x45 on blsp_i2c5 GPIO 18 SDA / GPIO 19 SCL (kern.ugg.led)
++ * ----------------------------------------------------------------------------- */
++#define UGG_LED_I2C_PHYS        (TLMM_BASE_PHYS + 18UL * 0x1000UL)
++#define UGG_LED_PIN_SDA         0u      /* GPIO 18 */
++#define UGG_LED_PIN_SCL         1u      /* GPIO 19 */
++#define UGG_AW2013_ADDR         0x45u
++
++static LCK_GRP_DECLARE(ugg_periph_grp, "ugg_periph");
++static LCK_MTX_DECLARE(ugg_periph_lock, &ugg_periph_grp);
++static bool ugg_periph_inited;
++static bool ugg_periph_enabled;
++static vm_offset_t ugg_vib_gpio;        /* GPIO 9 */
++static vm_offset_t ugg_fl_en_gpio;      /* GPIO 33 */
++static vm_offset_t ugg_fl_now_gpio;     /* GPIO 34 */
++static vm_offset_t ugg_fl_front_gpio;   /* GPIO 50 */
++static vm_offset_t ugg_led_i2c_tlmm;    /* GPIO 18..19 */
++static thread_call_t ugg_vib_off_call;
++static thread_call_t ugg_torch_off_call;
++static int ugg_torch_state;
++static bool ugg_aw2013_ok;
++static int ugg_led_manual = -1;
++static int ugg_led_cur;
++static int ugg_chg_led_last = -1;
++
++static bool
++ugg_led_scl_high(vm_offset_t tlmm)
++{
++	tlmm_gpio_in(tlmm, UGG_LED_PIN_SCL);
++	for (uint32_t i = 0; i <= 500u; i++) {
++		if (tlmm_gpio_get(tlmm, UGG_LED_PIN_SCL)) return true;
++		if (i < 500u) santoni_udelay(1);
++	}
++	return false;
++}
++
++static void
++ugg_led_bus_release(vm_offset_t tlmm)
++{
++	tlmm_gpio_in(tlmm, UGG_LED_PIN_SCL);
++	tlmm_gpio_in(tlmm, UGG_LED_PIN_SDA);
++}
++
++static bool
++ugg_led_i2c_start(vm_offset_t tlmm)
++{
++	tlmm_gpio_in(tlmm, UGG_LED_PIN_SDA);
++	santoni_udelay(10);
++	if (!ugg_led_scl_high(tlmm)) return false;
++	santoni_udelay(10);
++	if (!tlmm_gpio_get(tlmm, UGG_LED_PIN_SDA)) return false;
++	tlmm_gpio_out_low(tlmm, UGG_LED_PIN_SDA);
++	santoni_udelay(10);
++	tlmm_gpio_out_low(tlmm, UGG_LED_PIN_SCL);
++	santoni_udelay(10);
++	return true;
++}
++
++static void
++ugg_led_i2c_stop(vm_offset_t tlmm)
++{
++	tlmm_gpio_out_low(tlmm, UGG_LED_PIN_SDA);
++	santoni_udelay(10);
++	(void)ugg_led_scl_high(tlmm);
++	santoni_udelay(10);
++	tlmm_gpio_in(tlmm, UGG_LED_PIN_SDA);
++	santoni_udelay(10);
++	ugg_led_bus_release(tlmm);
++}
++
++static bool
++ugg_led_i2c_wbyte(vm_offset_t tlmm, uint8_t b)
++{
++	for (int i = 7; i >= 0; i--) {
++		if ((b >> i) & 1u) tlmm_gpio_in(tlmm, UGG_LED_PIN_SDA);
++		else tlmm_gpio_out_low(tlmm, UGG_LED_PIN_SDA);
++		santoni_udelay(10);
++		if (!ugg_led_scl_high(tlmm)) return false;
++		santoni_udelay(10);
++		tlmm_gpio_out_low(tlmm, UGG_LED_PIN_SCL);
++		santoni_udelay(10);
++	}
++	tlmm_gpio_in(tlmm, UGG_LED_PIN_SDA);
++	santoni_udelay(10);
++	if (!ugg_led_scl_high(tlmm)) return false;
++	santoni_udelay(10);
++	bool ack = (tlmm_gpio_get(tlmm, UGG_LED_PIN_SDA) == 0);
++	tlmm_gpio_out_low(tlmm, UGG_LED_PIN_SCL);
++	santoni_udelay(10);
++	return ack;
++}
++
++static bool
++ugg_led_i2c_rbyte(vm_offset_t tlmm, uint8_t *out)
++{
++	uint8_t v = 0;
++	tlmm_gpio_in(tlmm, UGG_LED_PIN_SDA);
++	for (int i = 7; i >= 0; i--) {
++		santoni_udelay(10);
++		if (!ugg_led_scl_high(tlmm)) return false;
++		santoni_udelay(10);
++		if (tlmm_gpio_get(tlmm, UGG_LED_PIN_SDA)) v |= (uint8_t)(1u << i);
++		tlmm_gpio_out_low(tlmm, UGG_LED_PIN_SCL);
++	}
++	tlmm_gpio_in(tlmm, UGG_LED_PIN_SDA); /* NACK last byte */
++	santoni_udelay(10);
++	if (!ugg_led_scl_high(tlmm)) return false;
++	santoni_udelay(10);
++	tlmm_gpio_out_low(tlmm, UGG_LED_PIN_SCL);
++	santoni_udelay(10);
++	*out = v;
++	return true;
++}
++
++static bool
++ugg_aw2013_read_locked(uint8_t reg, uint8_t *out)
++{
++	if (!ugg_led_i2c_tlmm) return false;
++	bool ok = ugg_led_i2c_start(ugg_led_i2c_tlmm) &&
++	    ugg_led_i2c_wbyte(ugg_led_i2c_tlmm, (uint8_t)(UGG_AW2013_ADDR << 1)) &&
++	    ugg_led_i2c_wbyte(ugg_led_i2c_tlmm, reg) &&
++	    ugg_led_i2c_start(ugg_led_i2c_tlmm) &&
++	    ugg_led_i2c_wbyte(ugg_led_i2c_tlmm, (uint8_t)((UGG_AW2013_ADDR << 1) | 1u)) &&
++	    ugg_led_i2c_rbyte(ugg_led_i2c_tlmm, out);
++	ugg_led_i2c_stop(ugg_led_i2c_tlmm);
++	santoni_udelay(40);
++	return ok;
++}
++
++static bool
++ugg_aw2013_write_locked(uint8_t reg, uint8_t val)
++{
++	if (!ugg_led_i2c_tlmm) return false;
++	bool ok = ugg_led_i2c_start(ugg_led_i2c_tlmm) &&
++	    ugg_led_i2c_wbyte(ugg_led_i2c_tlmm, (uint8_t)(UGG_AW2013_ADDR << 1)) &&
++	    ugg_led_i2c_wbyte(ugg_led_i2c_tlmm, reg) &&
++	    ugg_led_i2c_wbyte(ugg_led_i2c_tlmm, val);
++	ugg_led_i2c_stop(ugg_led_i2c_tlmm);
++	santoni_udelay(40);
++	return ok;
++}
++
++static void
++ugg_aw2013_apply_locked(int level)
++{
++	if (!ugg_aw2013_ok) return;
++	if (level < 0) level = 0;
++	if (level > 255) level = 255;
++	if (level == 0) {
++		(void)ugg_aw2013_write_locked(0x34u, 0x00u);
++		(void)ugg_aw2013_write_locked(0x30u, 0x00u);
++		(void)ugg_aw2013_write_locked(0x01u, 0x00u);
++	} else {
++		(void)ugg_aw2013_write_locked(0x01u, 0x01u); /* GCR enable */
++		(void)ugg_aw2013_write_locked(0x31u, 0x01u); /* LCFG0: direct PWM, 5 mA */
++		(void)ugg_aw2013_write_locked(0x34u, (uint8_t)level); /* PWM0 */
++		(void)ugg_aw2013_write_locked(0x30u, 0x01u); /* LCTR ch0 on */
++	}
++	ugg_led_cur = level;
++}
++
++static void
++ugg_vib_off_cb(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	lck_mtx_lock(&ugg_periph_lock);
++	if (ugg_vib_gpio) {
++		tlmm_gpio_out_cfg(ugg_vib_gpio, 0, 0, TLMM_OE);
++	}
++	lck_mtx_unlock(&ugg_periph_lock);
++}
++
++static void
++ugg_torch_apply_locked(int mode)
++{
++	if (ugg_fl_en_gpio && ugg_fl_now_gpio) {
++		/* DTB /soc/flashlight: torch-seq-val = <0 1> (flash_en=0, flash_now=1) */
++		tlmm_gpio_out_cfg(ugg_fl_en_gpio, 0, 0, TLMM_OE);
++		tlmm_gpio_out_cfg(ugg_fl_now_gpio, 0, (mode & 1) ? 1 : 0, TLMM_OE);
++	}
++	if (ugg_fl_front_gpio) {
++		/* DTB /soc/flashlight-front: GPIO 50 = flash_now */
++		tlmm_gpio_out_cfg(ugg_fl_front_gpio, 0, (mode & 2) ? 1 : 0, TLMM_OE);
++	}
++	ugg_torch_state = mode & 3;
++}
++
++static void
++ugg_torch_off_cb(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	lck_mtx_lock(&ugg_periph_lock);
++	if (ugg_torch_state != 0) {
++		ugg_torch_apply_locked(0);
++		printf("UGG PERIPH: flashlight safety auto-off after 10 min\n");
++	}
++	lck_mtx_unlock(&ugg_periph_lock);
++}
++
++static void
++ugg_periph_init(void)
++{
++	lck_mtx_lock(&ugg_periph_lock);
++	if (ugg_periph_inited) {
++		lck_mtx_unlock(&ugg_periph_lock);
++		return;
++	}
++	ugg_periph_inited = true;
++	int en = 1;
++	(void)PE_parse_boot_argn("ugg_periph", &en, sizeof(en));
++	if (en == 0) {
++		lck_mtx_unlock(&ugg_periph_lock);
++		printf("UGG PERIPH: disabled via ugg_periph=0\n");
++		return;
++	}
++	ugg_vib_gpio = ml_io_map(TLMM_BASE_PHYS + 9UL * 0x1000UL, 0x1000);
++	ugg_fl_en_gpio = ml_io_map(TLMM_BASE_PHYS + 33UL * 0x1000UL, 0x1000);
++	ugg_fl_now_gpio = ml_io_map(TLMM_BASE_PHYS + 34UL * 0x1000UL, 0x1000);
++	ugg_fl_front_gpio = ml_io_map(TLMM_BASE_PHYS + 50UL * 0x1000UL, 0x1000);
++	ugg_led_i2c_tlmm = ml_io_map(UGG_LED_I2C_PHYS, 0x2000);
++	ugg_vib_off_call = thread_call_allocate(&ugg_vib_off_cb, NULL);
++	ugg_torch_off_call = thread_call_allocate(&ugg_torch_off_cb, NULL);
++	if (ugg_vib_gpio) tlmm_gpio_out_cfg(ugg_vib_gpio, 0, 0, TLMM_OE);
++	ugg_torch_apply_locked(0);
++	if (ugg_led_i2c_tlmm) {
++		ugg_led_bus_release(ugg_led_i2c_tlmm);
++		santoni_udelay(20);
++		uint8_t id = 0;
++		if (ugg_aw2013_read_locked(0x00u, &id) && id == 0x33u) {
++			ugg_aw2013_ok = true;
++			ugg_aw2013_apply_locked(0);
++		}
++	}
++	ugg_periph_enabled = true;
++	lck_mtx_unlock(&ugg_periph_lock);
++	printf("UGG PERIPH: ready vib(g9)=%d torch(g33/34/50)=%d aw2013(g18/19@0x45)=%d\n",
++	    ugg_vib_gpio != 0, (ugg_fl_en_gpio && ugg_fl_now_gpio && ugg_fl_front_gpio), ugg_aw2013_ok);
++}
++
++void ugg_led_set_charge_state(int state);
++void
++ugg_led_set_charge_state(int state)
++{
++	static int chg_led = -1;
++	if (chg_led < 0) {
++		int v = 1;
++		(void)PE_parse_boot_argn("ugg_chg_led", &v, sizeof(v));
++		chg_led = (v != 0) ? 1 : 0;
++	}
++	if (!chg_led || state == ugg_chg_led_last) return;
++	lck_mtx_lock(&ugg_periph_lock);
++	ugg_chg_led_last = state;
++	if (ugg_periph_enabled && ugg_aw2013_ok && ugg_led_manual < 0) {
++		int lvl = (state == 2) ? 48 : ((state == 1) ? 24 : 0);
++		ugg_aw2013_apply_locked(lvl);
++	}
++	lck_mtx_unlock(&ugg_periph_lock);
++}
++
++static int
++ugg_vibrate_sysctl SYSCTL_HANDLER_ARGS
++{
++	int val = 0;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
++	lck_mtx_lock(&ugg_periph_lock);
++	if (!ugg_periph_enabled || !ugg_vib_gpio) {
++		lck_mtx_unlock(&ugg_periph_lock);
++		return ENODEV;
++	}
++	if (val <= 0) {
++		if (ugg_vib_off_call) (void)thread_call_cancel(ugg_vib_off_call);
++		tlmm_gpio_out_cfg(ugg_vib_gpio, 0, 0, TLMM_OE);
++	} else {
++		if (val > 3000) val = 3000;
++		tlmm_gpio_out_cfg(ugg_vib_gpio, 0, 1, TLMM_OE | TLMM_DRV_8MA);
++		if (ugg_vib_off_call) {
++			uint64_t deadline;
++			clock_interval_to_deadline((uint32_t)val, NSEC_PER_MSEC, &deadline);
++			(void)thread_call_enter_delayed(ugg_vib_off_call, deadline);
++		}
++	}
++	lck_mtx_unlock(&ugg_periph_lock);
++	return 0;
++}
++SYSCTL_PROC(_kern_ugg, OID_AUTO, vibrate_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, ugg_vibrate_sysctl, "I", "UGG GPIO 9 vibrator pulse (0=off, 1..3000 ms)");
++
++static int
++ugg_torch_sysctl SYSCTL_HANDLER_ARGS
++{
++	int val = ugg_torch_state;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
++	lck_mtx_lock(&ugg_periph_lock);
++	if (!ugg_periph_enabled || !ugg_fl_en_gpio || !ugg_fl_now_gpio) {
++		lck_mtx_unlock(&ugg_periph_lock);
++		return ENODEV;
++	}
++	if (val < 0) val = 0;
++	if (val > 3) val = 3;
++	ugg_torch_apply_locked(val);
++	if (ugg_torch_off_call) {
++		if (val == 0) {
++			(void)thread_call_cancel(ugg_torch_off_call);
++		} else {
++			uint64_t deadline;
++			clock_interval_to_deadline(600u, NSEC_PER_SEC, &deadline);
++			(void)thread_call_enter_delayed(ugg_torch_off_call, deadline);
++		}
++	}
++	lck_mtx_unlock(&ugg_periph_lock);
++	return 0;
++}
++SYSCTL_PROC(_kern_ugg, OID_AUTO, torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, ugg_torch_sysctl, "I", "UGG flashlight (0=off, 1=rear, 2=front, 3=both)");
++
++static int
++ugg_led_sysctl SYSCTL_HANDLER_ARGS
++{
++	int val = ugg_led_cur;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
++	lck_mtx_lock(&ugg_periph_lock);
++	if (!ugg_periph_enabled || !ugg_aw2013_ok) {
++		lck_mtx_unlock(&ugg_periph_lock);
++		return ENODEV;
++	}
++	if (val < 0) {
++		ugg_led_manual = -1; /* return to auto charge-LED mode */
++		int lvl = (ugg_chg_led_last == 2) ? 48 : ((ugg_chg_led_last == 1) ? 24 : 0);
++		ugg_aw2013_apply_locked(lvl);
++	} else {
++		if (val > 255) val = 255;
++		ugg_led_manual = val;
++		ugg_aw2013_apply_locked(val);
++	}
++	lck_mtx_unlock(&ugg_periph_lock);
++	return 0;
++}
++SYSCTL_PROC(_kern_ugg, OID_AUTO, led, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, ugg_led_sysctl, "I", "UGG AW2013 white LED (-1=auto, 0=off, 1..255=brightness)");
++
+ /*
+  * Read one PMIC register through the SPMI arbiter, observer channel.
+  * Read-only: the RPM owns the PM8937 regulators, and a direct write has
+@@ -6332,6 +6705,7 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 						last_x[id] = pts[i].x;
+ 						last_y[id] = pts[i].y;
+ 					}
++					__atomic_fetch_add(&gUggTouchActivityGen, 1u, __ATOMIC_RELAXED);
+ 					if (down != active[id]) {
+ 						active[id] = down;
+ 						if (reports <= 30) {
+@@ -6380,6 +6754,7 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ static void
+ santoni_keys_start(void)
+ {
++	ugg_periph_init();
+ 	thread_t thread;
+ 	if (kernel_thread_start(santoni_buttons_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index 30aae60..eb85dea 100644
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -28,6 +28,8 @@ extern "C" {
+ #include "../../../bsd/dev/santoni_gpu_raster_batch.h"
+ extern ppnum_t pmap_find_phys(pmap_t,addr64_t);
+ extern void sweet_dcache_flush(vm_offset_t addr, unsigned length);
++extern volatile uint32_t gUggGpuActivityGen;
++volatile uint32_t gUggGpuActivityGen;
+ }
+ #include "SweetSurface.h"
+ 
+@@ -376,8 +378,9 @@ static bool __attribute__((noinline)) gfx_prepare(void *,const sgpu_graphics_sna
+         }
+         if(!ok && reject_logs<64) {
+             reject_logs++;
+-            IOLog("SANTONI GPU: submit prepare reject #%u err=%u reg=0x%x op=0x%x info=0x%x draws=%u clears=%u\n",
+-                reject_logs,gfx.raster.error,gfx.raster.fail_reg,gfx.raster.fail_op,gfx.raster.fail_info,
++            char pname[32]=""; proc_selfname(pname,sizeof(pname));
++            IOLog("SANTONI GPU: submit prepare reject #%u [%s] err=%u reg=0x%x op=0x%x info=0x%x draws=%u clears=%u\n",
++                reject_logs,pname,gfx.raster.error,gfx.raster.fail_reg,gfx.raster.fail_op,gfx.raster.fail_info,
+                 gfx.raster.draws,gfx.raster.clears);
+             IOLog("SANTONI GPU: submit meta ns=%u nr=%u ranges=%u prof=%u s0=[0x%x->0x%x %uB] r0=[0x%x %uB]\n",
+                 ns,nr,count,gfx.policy.vm_profile,
+@@ -734,6 +737,7 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
+                 ibs[i]={request.ib[i].handle,request.ib[i].offset,request.ib[i].bytes};
+             uint32_t seq=sgpu_graphics_submit(&gfx.core,owner,ibs,request.ibs,request.handle,request.handles);
+             if(seq) {
++                __atomic_fetch_add(&gUggGpuActivityGen, 1u, __ATOMIC_RELAXED);
+                 for(uint32_t k=0;k<gfx.core.submit_nb;k++) {
+                     sgpu_graphics_bo *b=&gfx.core.bo[gfx.core.submit_slots[k]];
+                     if(b->live && b->imported && b->flags==SGPU_GRAPHICS_RW) {
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 1ee95f7..4249df5 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -20,9 +20,13 @@ extern "C" int sweet_i2c1_init(void);
+ extern "C" int sweet_cpufreq_max(void);    /* bsd/dev/sweet_cpufreq.c */
+ extern "C" int sweet_i2c1_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len);
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+-/* bsd/dev/santoni_sdhci.c: UGG battery bus (blsp_i2c2, GPIO 6/7) */
++/* bsd/dev/santoni_sdhci.c: UGG battery bus (blsp_i2c2, GPIO 6/7) + charging LED */
+ extern "C" int ugg_batt_i2c_init(void);
+ extern "C" int ugg_batt_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len);
++extern "C" int ugg_batt_i2c_write(uint8_t addr, uint8_t reg, uint8_t val);
++extern "C" void ugg_led_set_charge_state(int state);
++extern "C" volatile int gUggBattTempDeciC;
++volatile int gUggBattTempDeciC = 250;
+ #endif
+ 
+ class SweetBattery : public IOPMPowerSource {
+@@ -378,6 +382,51 @@ SweetBattery::pollUgg(void)
+ 	bool charging = external && (chrg == 1u || chrg == 2u);
+ 	bool done = external && (chrg == 3u);
+ 
++	if (tempOk) {
++		__atomic_store_n(&gUggBattTempDeciC, (int)(tempCentiC / 10u), __ATOMIC_RELAXED);
++	}
++	/* Safe JEITA-bounded BQ25601 2.0A DCP fast charging (opt-out ugg_fastchg=0). */
++	if (external && vbus == 2u && tempOk) {
++		static int fastchg = -1;
++		if (fastchg < 0) {
++			int fc = 1;
++			(void)PE_parse_boot_argn("ugg_fastchg", &fc, sizeof(fc));
++			fastchg = (fc != 0) ? 1 : 0;
++		}
++		if (fastchg == 1) {
++			uint8_t want_iindpm, want_ichg;
++			if (tempCentiC >= 1500u && tempCentiC < 4200u) {
++				want_iindpm = 0x13u; /* 2000 mA */
++				want_ichg = 0x21u;   /* 1980 mA (33 * 60 mA) */
++			} else if ((tempCentiC >= 500u && tempCentiC < 1500u) ||
++			    (tempCentiC >= 4200u && tempCentiC < 4500u)) {
++				want_iindpm = 0x09u; /* 1000 mA JEITA cool/warm */
++				want_ichg = 0x0fu;   /* 900 mA */
++			} else {
++				want_iindpm = 0x04u; /* 500 mA JEITA cold/hot */
++				want_ichg = 0x08u;   /* 480 mA */
++			}
++			uint8_t r0 = 0, r2 = 0;
++			if (ugg_batt_i2c_read(0x6bu, 0x00u, &r0, 1u) == 0 &&
++			    ugg_batt_i2c_read(0x6bu, 0x02u, &r2, 1u) == 0) {
++				bool chg = false;
++				if ((r0 & 0x1fu) != want_iindpm) {
++					if (ugg_batt_i2c_write(0x6bu, 0x00u, (uint8_t)((r0 & ~0x1fu) | want_iindpm)) == 0)
++						chg = true;
++				}
++				if ((r2 & 0x3fu) != want_ichg) {
++					if (ugg_batt_i2c_write(0x6bu, 0x02u, (uint8_t)((r2 & ~0x3fu) | want_ichg)) == 0)
++						chg = true;
++				}
++				if (chg) {
++					IOLog("UGG CHG: BQ25601 DCP iindpm=%umA ichg=%umA (batt=%u.%02uC)\n",
++					    ((unsigned)want_iindpm + 1u) * 100u, (unsigned)want_ichg * 60u,
++					    tempCentiC / 100u, tempCentiC % 100u);
++				}
++			}
++		}
++	}
++	ugg_led_set_charge_state(external ? (done ? 2 : (charging ? 1 : 0)) : 0);
+ 	unsigned pubPct = done ? 100u : percent;
+ 	unsigned pubCur = done ? fullMah : remMah;
+ 	publish(pubPct, mv, ma, external, external, charging, done, true, curOk,
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 60140ae..5f4b22b 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -18,6 +18,7 @@
+ #include <kern/sched_prim.h>
+ #include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
++#include <sys/sysctl.h>
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+@@ -41,6 +42,338 @@ struct sweet_cpu_reset_trace {
+ static_assert(sizeof(sweet_cpu_reset_trace) == 64, "reset trace slot layout");
+ extern "C" sweet_cpu_reset_trace sweet_secondary_trace[SWEET_SMP_MAX_CPUS];
+ extern "C" void santoni_pmic_cpu_probe(void);
++extern "C" volatile uint32_t gUggUiActivityGen;
++extern "C" volatile uint32_t gUggGpuActivityGen;
++extern "C" volatile uint32_t gUggTouchActivityGen;
++extern "C" volatile int gUggBattTempDeciC;
++
++SYSCTL_DECL(_kern_ugg);
++static int gUggDieTempC = 35;
++static int gUggBattTempOut = 250;
++static int gUggC1Mhz = 1094;
++static int gUggC0Mhz = 1094;
++static int gUggDvfsCapL = 68;
++SYSCTL_INT(_kern_ugg, OID_AUTO, temp_c, CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    &gUggDieTempC, 0, "UGG MSM8940 max die temperature (C)");
++SYSCTL_INT(_kern_ugg, OID_AUTO, batt_temp_c, CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    &gUggBattTempOut, 0, "UGG BQ27426 battery temperature (deci-C)");
++SYSCTL_INT(_kern_ugg, OID_AUTO, cpu_mhz, CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    &gUggC1Mhz, 0, "UGG performance cluster c1 frequency (MHz)");
++SYSCTL_INT(_kern_ugg, OID_AUTO, c0_mhz, CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    &gUggC0Mhz, 0, "UGG power cluster c0 frequency (MHz)");
++SYSCTL_INT(_kern_ugg, OID_AUTO, dvfs_cap_l, CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    &gUggDvfsCapL, 0, "UGG DVFS thermal ceiling PLL multiplier L");
++
++struct ugg_cluster_clk {
++	vm_offset_t apcs;
++	vm_offset_t pll;
++	uint32_t orig_cfg;
++	uint32_t cur_l;
++	bool ready;
++};
++static struct ugg_cluster_clk gUggClkC1;
++static struct ugg_cluster_clk gUggClkC0;
++
++static struct {
++	vm_offset_t srot;
++	vm_offset_t tm;
++	uint32_t ver_major;
++	int slope[11];
++	int offset[11];
++	bool ready;
++} gUggTsens;
++
++static inline void
++ugg_spin_us(uint32_t usecs)
++{
++	uint64_t deadline;
++	nanoseconds_to_deadline((uint64_t)usecs * 1000ULL, &deadline);
++	while (mach_absolute_time() < deadline) {
++		__builtin_arm_yield();
++	}
++}
++
++static bool
++ugg_pll_set_l(struct ugg_cluster_clk *clk, uint32_t target_l, const char *name, bool verbose)
++{
++	if (!clk || !clk->ready || !clk->apcs || !clk->pll || target_l < 36u || target_l > 73u) {
++		return false;
++	}
++	uint32_t orig_l = *(volatile uint32_t *)(clk->pll + 0x04);
++	if (orig_l == target_l) {
++		clk->cur_l = target_l;
++		return true;
++	}
++	uint32_t mode = *(volatile uint32_t *)(clk->pll + 0x00);
++	uint32_t st = *(volatile uint32_t *)(clk->pll + 0x1c);
++	if ((mode & 0x7u) != 0x7u || (st & 0x10000u) == 0u) {
++		return false;
++	}
++	uint32_t orig_cfg = clk->orig_cfg;
++	uint32_t safe_cfg = (orig_cfg & ~0x71fu) | 0x403u; /* GPLL0 / 2 = 400 MHz */
++	*(volatile uint32_t *)(clk->apcs + 0x54) = safe_cfg;
++	__builtin_arm_dsb(DSB_SY);
++	*(volatile uint32_t *)(clk->apcs + 0x50) = 1u;
++	__builtin_arm_dsb(DSB_SY);
++	unsigned us_mux = 0;
++	while ((*(volatile uint32_t *)(clk->apcs + 0x50) & 1u) != 0u && us_mux < 200u) {
++		ugg_spin_us(1);
++		us_mux++;
++	}
++	if ((*(volatile uint32_t *)(clk->apcs + 0x50) & 1u) != 0u) {
++		if (verbose) IOLog("UGG CPU CLK: %s mux-to-GPLL0 timeout\n", name);
++		return false;
++	}
++	*(volatile uint32_t *)(clk->pll + 0x00) = mode & ~0x1u; /* clear OUTCTRL */
++	__builtin_arm_dsb(DSB_SY);
++	ugg_spin_us(5);
++	*(volatile uint32_t *)(clk->pll + 0x00) = mode & ~0x7u; /* hold reset */
++	__builtin_arm_dsb(DSB_SY);
++	ugg_spin_us(10);
++	*(volatile uint32_t *)(clk->pll + 0x04) = target_l;
++	__builtin_arm_dsb(DSB_SY);
++	*(volatile uint32_t *)(clk->pll + 0x00) = (mode & ~0x7u) | 0x2u; /* BYPASSNL */
++	__builtin_arm_dsb(DSB_SY);
++	ugg_spin_us(5);
++	*(volatile uint32_t *)(clk->pll + 0x00) = (mode & ~0x7u) | 0x6u; /* RESET_N */
++	__builtin_arm_dsb(DSB_SY);
++	unsigned us_lock = 0;
++	while ((*(volatile uint32_t *)(clk->pll + 0x1c) & 0x10000u) == 0u && us_lock < 2000u) {
++		ugg_spin_us(1);
++		us_lock++;
++	}
++	bool locked = (*(volatile uint32_t *)(clk->pll + 0x1c) & 0x10000u) != 0u;
++	if (!locked) {
++		*(volatile uint32_t *)(clk->pll + 0x00) = mode & ~0x7u;
++		__builtin_arm_dsb(DSB_SY);
++		ugg_spin_us(10);
++		*(volatile uint32_t *)(clk->pll + 0x04) = orig_l;
++		__builtin_arm_dsb(DSB_SY);
++		*(volatile uint32_t *)(clk->pll + 0x00) = (mode & ~0x7u) | 0x2u;
++		__builtin_arm_dsb(DSB_SY);
++		ugg_spin_us(5);
++		*(volatile uint32_t *)(clk->pll + 0x00) = (mode & ~0x7u) | 0x6u;
++		__builtin_arm_dsb(DSB_SY);
++		for (unsigned r = 0; r < 2000u && (*(volatile uint32_t *)(clk->pll + 0x1c) & 0x10000u) == 0u; r++)
++			ugg_spin_us(1);
++	}
++	*(volatile uint32_t *)(clk->pll + 0x00) = (mode & ~0x7u) | 0x7u; /* OUTCTRL */
++	__builtin_arm_dsb(DSB_SY);
++	ugg_spin_us(5);
++	*(volatile uint32_t *)(clk->apcs + 0x54) = orig_cfg;
++	__builtin_arm_dsb(DSB_SY);
++	*(volatile uint32_t *)(clk->apcs + 0x50) = 1u;
++	__builtin_arm_dsb(DSB_SY);
++	for (unsigned r = 0; r < 200u && (*(volatile uint32_t *)(clk->apcs + 0x50) & 1u) != 0u; r++)
++		ugg_spin_us(1);
++	uint32_t n_l = *(volatile uint32_t *)(clk->pll + 0x04);
++	uint32_t n_st = *(volatile uint32_t *)(clk->pll + 0x1c);
++	uint32_t n_mhz = n_l * 19200u / 1000u;
++	clk->cur_l = n_l;
++	if (verbose || !locked) {
++		IOLog("UGG CPU CLK: %s %s L=%u->%u est=%uMHz st=%#x (%uus/%uus)\n",
++		    name, locked ? "OK" : "ROLLBACK", orig_l, n_l, n_mhz, n_st, us_mux, us_lock);
++	}
++	return locked;
++}
++
++/* MSM8937/MSM8940 TSENS v1 read-only thermal monitor (SROT 0x4a8000, TM 0x4a9000, QFPROM 0xa4000). */
++static void
++ugg_tsens_init(vm_offset_t efuse)
++{
++	gUggTsens.srot = ml_io_map(0x004a8000, 0x1000);
++	gUggTsens.tm = ml_io_map(0x004a9000, 0x1000);
++	if (!gUggTsens.srot || !gUggTsens.tm) {
++		IOLog("UGG TSENS: MMIO map failed\n");
++		return;
++	}
++	uint32_t ver = *(volatile uint32_t *)(gUggTsens.srot + 0x0000);
++	uint32_t ctrl = *(volatile uint32_t *)(gUggTsens.srot + 0x0004);
++	gUggTsens.ver_major = (ver >> 28) & 0xfu;
++	/* Factory calibration from msm8937 QFPROM (0x000a41d8, 0x000a4210, 0x000a4230) + UGG DTB offsets. */
++	static const int t1_off[11] = { 0, -2, -5, -3, -1, -1, -1, 0, 1, -1, -6 };
++	static const int t2_off[11] = { 1, 1, -7, 5, 4, 7, 6, 2, 3, 1, 7 };
++	uint32_t mode = 0, base1 = 0, base2 = 0;
++	uint32_t sp1[11] = { 0 }, sp2[11] = { 0 };
++	if (efuse) {
++		uint64_t w1d8 = (uint64_t)*(volatile uint32_t *)(efuse + 0x1d8) |
++		    ((uint64_t)*(volatile uint32_t *)(efuse + 0x1dc) << 32);
++		uint64_t w210 = (uint64_t)*(volatile uint32_t *)(efuse + 0x210) |
++		    ((uint64_t)*(volatile uint32_t *)(efuse + 0x214) << 32);
++		uint32_t q230 = *(volatile uint32_t *)(efuse + 0x230);
++		base1 = (uint32_t)(w1d8 & 0xffu);
++		base2 = (uint32_t)((w1d8 >> 56) & 0xffu);
++		mode  = (uint32_t)(w210 & 0x7u);
++		sp1[0] = (uint32_t)((w210 >> 3) & 0x3fu);  sp2[0] = (uint32_t)((w210 >> 9) & 0x3fu);
++		sp1[1] = (uint32_t)((w210 >> 15) & 0x3fu); sp2[1] = (uint32_t)((w210 >> 21) & 0x3fu);
++		sp1[2] = (uint32_t)((w210 >> 27) & 0x3fu); sp2[2] = (uint32_t)((w210 >> 33) & 0x3fu);
++		sp1[3] = (uint32_t)((w210 >> 39) & 0x3fu); sp2[3] = (uint32_t)((w210 >> 45) & 0x3fu);
++		sp1[4] = (uint32_t)((w210 >> 51) & 0x3fu); sp2[4] = (uint32_t)((w210 >> 57) & 0x3fu);
++		sp1[5] = (uint32_t)((w1d8 >> 8) & 0x3fu);  sp2[5] = (uint32_t)((w1d8 >> 14) & 0x3fu);
++		sp1[6] = (uint32_t)((w1d8 >> 20) & 0x3fu); sp2[6] = (uint32_t)((w1d8 >> 26) & 0x3fu);
++		sp1[7] = (uint32_t)((w1d8 >> 32) & 0x3fu); sp2[7] = (uint32_t)((w1d8 >> 38) & 0x3fu);
++		sp1[8] = (uint32_t)((w1d8 >> 44) & 0x3fu); sp2[8] = (uint32_t)((w1d8 >> 50) & 0x3fu);
++		sp1[9] = (uint32_t)(q230 & 0x3fu);         sp2[9] = (uint32_t)((q230 >> 6) & 0x3fu);
++		sp1[10]= (uint32_t)((q230 >> 12) & 0x3fu); sp2[10]= (uint32_t)((q230 >> 18) & 0x3fu);
++	}
++	for (unsigned i = 0; i < 11u; i++) {
++		int p1 = (int)((base1 << 2) + sp1[i]);
++		int p2 = (int)((base2 << 2) + sp2[i]);
++		if (mode == 2u || mode == 4u) {
++			p1 += t1_off[i];
++			p2 += t2_off[i];
++		}
++		int slope = 3200;
++		if ((mode == 2u || mode == 6u) && p2 > p1 + 80 && p2 < p1 + 600) {
++			slope = (p2 - p1) * 1000 / 90;
++		}
++		if (p1 < 200 || p1 > 800) {
++			p1 = 500; /* conservative fallback */
++			slope = 3200;
++		}
++		gUggTsens.slope[i] = slope;
++		gUggTsens.offset[i] = p1 * 1000 - 30 * slope;
++	}
++	gUggTsens.ready = ((ctrl & 1u) != 0u);
++	uint32_t s0 = *(volatile uint32_t *)(gUggTsens.tm + (gUggTsens.ver_major >= 2u ? 0xa0u : 0x44u));
++	IOLog("UGG TSENS: ver=%#x ctrl=%#x mode=%u b1=%u b2=%u s0=%#x ready=%u\n",
++	    ver, ctrl, mode, base1, base2, s0, gUggTsens.ready ? 1u : 0u);
++}
++
++static int
++ugg_tsens_max_temp_c(bool *valid_out)
++{
++	if (valid_out) *valid_out = false;
++	if (!gUggTsens.ready || !gUggTsens.tm) {
++		return 35;
++	}
++	int max_c = -100;
++	unsigned good = 0;
++	for (unsigned i = 0; i < 11u; i++) {
++		int c = -100;
++		if (gUggTsens.ver_major >= 2u) {
++			uint32_t st = *(volatile uint32_t *)(gUggTsens.tm + 0xa0u + i * 4u);
++			if ((st & (1u << 21)) == 0u) continue;
++			int raw = (int)(st & 0x3ffu);
++			if (raw & 0x200) raw -= 1024;
++			c = raw / 10;
++		} else {
++			uint32_t st = *(volatile uint32_t *)(gUggTsens.tm + 0x44u + i * 4u);
++			if ((st & (1u << 14)) == 0u) continue;
++			int code = (int)(st & 0x3ffu);
++			int den = gUggTsens.slope[i];
++			if (den <= 0) continue;
++			int num = code * 1000 - gUggTsens.offset[i];
++			c = (num >= 0 ? (num + den / 2) : (num - den / 2)) / den;
++		}
++		if (c >= -5 && c <= 125) {
++			if (c > max_c) max_c = c;
++			good++;
++		}
++	}
++	if (good == 0u) {
++		return 35;
++	}
++	if (valid_out) *valid_out = true;
++	return max_c;
++}
++
++static void
++ugg_dvfs_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	int max_l = 68; /* ~1305 MHz safe burst on stock S5 nominal; boot-arg ugg_c1_max=57..73 */
++	(void)PE_parse_boot_argn("ugg_c1_max", &max_l, sizeof(max_l));
++	if (max_l < 57) max_l = 57;
++	if (max_l > 73) max_l = 73;
++	uint32_t last_ui = __atomic_load_n(&gUggUiActivityGen, __ATOMIC_RELAXED);
++	uint32_t last_gpu = __atomic_load_n(&gUggGpuActivityGen, __ATOMIC_RELAXED);
++	uint32_t last_touch = __atomic_load_n(&gUggTouchActivityGen, __ATOMIC_RELAXED);
++	unsigned ticks = 0, idle_ticks = 0, boost_hold = 180; /* 45s initial boot burst */
++	bool failed = false;
++	IOLog("UGG DVFS: dynamic governor started (c1 806..%uMHz, c0 768..1094MHz, tsens=%u)\n",
++	    (unsigned)max_l * 19200u / 1000u, gUggTsens.ready ? 1u : 0u);
++	for (;;) {
++		IOSleep(250);
++		ticks++;
++		bool tsens_ok = false;
++		int die_c = ugg_tsens_max_temp_c(&tsens_ok);
++		int batt_dc = __atomic_load_n(&gUggBattTempDeciC, __ATOMIC_RELAXED);
++		int batt_c = batt_dc / 10;
++		if (!tsens_ok) {
++			die_c = batt_c + 12;
++		}
++		gUggDieTempC = die_c;
++		gUggBattTempOut = batt_dc;
++
++		/* Thermal ceiling from both SoC TSENS and BQ27426 battery thermistor. */
++		uint32_t cap_c1 = (uint32_t)max_l;
++		uint32_t cap_c0 = 57u;
++		if (die_c >= 75 || batt_dc >= 450) {
++			cap_c1 = 48u; cap_c0 = 40u; /* ~921 / 768 MHz cool-down */
++		} else if (die_c >= 65 || batt_dc >= 420) {
++			cap_c1 = 57u; cap_c0 = 48u; /* ~1094 / 921 MHz */
++		} else if (die_c >= 55 || batt_dc >= 390) {
++			if (cap_c1 > 63u) cap_c1 = 63u; /* ~1209 MHz */
++		}
++		gUggDvfsCapL = (int)cap_c1;
++
++		uint32_t cur_ui = __atomic_load_n(&gUggUiActivityGen, __ATOMIC_RELAXED);
++		uint32_t cur_gpu = __atomic_load_n(&gUggGpuActivityGen, __ATOMIC_RELAXED);
++		uint32_t cur_touch = __atomic_load_n(&gUggTouchActivityGen, __ATOMIC_RELAXED);
++		uint32_t d_ui = cur_ui - last_ui;
++		uint32_t d_gpu = cur_gpu - last_gpu;
++		uint32_t d_touch = cur_touch - last_touch;
++		last_ui = cur_ui; last_gpu = cur_gpu; last_touch = cur_touch;
++
++		if (d_touch > 0u || d_gpu >= 6u || d_ui >= 6u) {
++			boost_hold = 6u; /* hold 1.5s burst */
++			idle_ticks = 0u;
++		} else if (d_gpu > 0u || d_ui > 0u) {
++			idle_ticks = 0u;
++			if (boost_hold > 0u) boost_hold--;
++		} else {
++			if (boost_hold > 0u) boost_hold--;
++			else if (idle_ticks < 1000u) idle_ticks++;
++		}
++
++		uint32_t want_c1, want_c0;
++		if (boost_hold > 0u) {
++			want_c1 = (uint32_t)max_l;
++			want_c0 = 57u;
++		} else if (idle_ticks < 8u) { /* active/recent UI (0..2s) */
++			want_c1 = 63u;
++			want_c0 = 57u;
++		} else if (idle_ticks < 16u) { /* light idle (2..4s) */
++			want_c1 = 57u;
++			want_c0 = 48u;
++		} else { /* steady idle (>=4s): cool & low power */
++			want_c1 = 42u;
++			want_c0 = 40u;
++		}
++		if (want_c1 > cap_c1) want_c1 = cap_c1;
++		if (want_c0 > cap_c0) want_c0 = cap_c0;
++
++		if (!failed) {
++			if (gUggClkC1.ready && want_c1 != gUggClkC1.cur_l) {
++				if (!ugg_pll_set_l(&gUggClkC1, want_c1, "c1", false)) {
++					failed = true;
++				}
++			}
++			if (!failed && gUggClkC0.ready && want_c0 != gUggClkC0.cur_l) {
++				if (!ugg_pll_set_l(&gUggClkC0, want_c0, "c0", false)) {
++					failed = true;
++				}
++			}
++		}
++		if (gUggClkC1.ready) gUggC1Mhz = (int)(gUggClkC1.cur_l * 19200u / 1000u);
++		if (gUggClkC0.ready) gUggC0Mhz = (int)(gUggClkC0.cur_l * 19200u / 1000u);
++		if ((ticks % 120u) == 0u) { /* every 30 s */
++			IOLog("UGG THERM: die=%dC(tsens=%u) batt=%d.%dC c1=%dMHz c0=%dMHz capL=%d\n",
++			    die_c, tsens_ok ? 1u : 0u, batt_dc / 10, batt_dc >= 0 ? (batt_dc % 10) : ((-batt_dc) % 10),
++			    gUggC1Mhz, gUggC0Mhz, gUggDvfsCapL);
++		}
++	}
++}
+ 
+ static void
+ ugg_cpu_clock_probe(void)
+@@ -78,150 +411,26 @@ ugg_cpu_clock_probe(void)
+ 		}
+ 		IOLog("UGG CPU CLK: %s cmd=%#x cfg=%#x src=%u hid=%u pll(mode=%#x L=%u M=%u N=%u st=%#x) est=%uMHz\n",
+ 		    clocks[i].name, cmd, cfg, src, hid, mode, pll_l, pll_m, pll_n, st, mhz);
+-		if (i == 0u && pll) {
+-			/* MSM8940 Performance cluster (c1): safe default L=63 (~1209 MHz) at stock PMIC S5
+-			 * nominal voltage (vset=0xe5). Boot-arg ugg_c1_l=57..73 (57=stock 1094 MHz, 73=1401 MHz). */
+-			int target_l = 63;
++		bool pll_ok = (pll && src == 5u && hid == 1u && (mode & 0x7u) == 0x7u &&
++		    (st & 0x10000u) != 0u && pll_m == 0u && pll_n == 1u);
++		if (i == 0u && pll_ok) {
++			gUggClkC1 = { apcs, pll, cfg, pll_l, true };
++			gUggC1Mhz = (int)mhz;
++			int target_l = 68; /* ~1305 MHz boot burst; opt-in/override ugg_c1_l=57..73 */
+ 			(void)PE_parse_boot_argn("ugg_c1_l", &target_l, sizeof(target_l));
+-			if (target_l != 0 && (target_l < 57 || target_l > 73)) {
+-				IOLog("UGG CPU CLK: c1 boost rejected ugg_c1_l=%d (safe range 57..73)\n", target_l);
+-			} else if (target_l > (int)pll_l && src == 5u && hid == 1u &&
+-			    (mode & 0x7u) == 0x7u && (st & 0x10000u) != 0u &&
+-			    pll_m == 0u && pll_n == 1u) {
+-				uint32_t orig_cfg = cfg, orig_l = pll_l;
+-				uint32_t safe_cfg = (orig_cfg & ~0x71fu) | 0x403u; /* GPLL0 / 2 = 400 MHz */
+-				*(volatile uint32_t *)(apcs + 0x54) = safe_cfg;
+-				__builtin_arm_dsb(DSB_SY);
+-				*(volatile uint32_t *)(apcs + 0x50) = 1u;
+-				__builtin_arm_dsb(DSB_SY);
+-				unsigned us_mux = 0;
+-				while ((*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u && us_mux < 200u) {
+-					delay(1);
+-					us_mux++;
+-				}
+-				if ((*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u) {
+-					IOLog("UGG CPU CLK: c1 boost mux-to-GPLL0 timeout\n");
+-				} else {
+-					*(volatile uint32_t *)(pll + 0x00) = mode & ~0x1u;
+-					__builtin_arm_dsb(DSB_SY);
+-					delay(5);
+-					*(volatile uint32_t *)(pll + 0x00) = mode & ~0x7u;
+-					__builtin_arm_dsb(DSB_SY);
+-					delay(10);
+-					*(volatile uint32_t *)(pll + 0x04) = (uint32_t)target_l;
+-					__builtin_arm_dsb(DSB_SY);
+-					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x2u;
+-					__builtin_arm_dsb(DSB_SY);
+-					delay(5);
+-					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x6u;
+-					__builtin_arm_dsb(DSB_SY);
+-					unsigned us_lock = 0;
+-					while ((*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) == 0u && us_lock < 2000u) {
+-						delay(1);
+-						us_lock++;
+-					}
+-					bool locked = (*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) != 0u;
+-					if (!locked) {
+-						*(volatile uint32_t *)(pll + 0x00) = mode & ~0x7u;
+-						__builtin_arm_dsb(DSB_SY);
+-						delay(10);
+-						*(volatile uint32_t *)(pll + 0x04) = orig_l;
+-						__builtin_arm_dsb(DSB_SY);
+-						*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x2u;
+-						__builtin_arm_dsb(DSB_SY);
+-						delay(5);
+-						*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x6u;
+-						__builtin_arm_dsb(DSB_SY);
+-						for (unsigned r = 0; r < 2000u && (*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) == 0u; r++)
+-							delay(1);
+-					}
+-					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x7u;
+-					__builtin_arm_dsb(DSB_SY);
+-					delay(5);
+-					*(volatile uint32_t *)(apcs + 0x54) = orig_cfg;
+-					__builtin_arm_dsb(DSB_SY);
+-					*(volatile uint32_t *)(apcs + 0x50) = 1u;
+-					__builtin_arm_dsb(DSB_SY);
+-					for (unsigned r = 0; r < 200u && (*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u; r++)
+-						delay(1);
+-					uint32_t n_l = *(volatile uint32_t *)(pll + 0x04);
+-					uint32_t n_st = *(volatile uint32_t *)(pll + 0x1c);
+-					uint32_t n_mhz = n_l * 19200u / 1000u;
+-					IOLog("UGG CPU CLK: c1 boost %s L=%u->%u est=%uMHz st=%#x (%uus/%uus)\n",
+-					    locked ? "OK" : "ROLLBACK", orig_l, n_l, n_mhz, n_st, us_mux, us_lock);
+-				}
++			if (target_l >= 57 && target_l <= 73 && target_l != (int)pll_l) {
++				(void)ugg_pll_set_l(&gUggClkC1, (uint32_t)target_l, "c1", true);
++				gUggC1Mhz = (int)(gUggClkC1.cur_l * 19200u / 1000u);
+ 			}
+ 		}
+-		if (i == 1u && pll) {
++		if (i == 1u && pll_ok) {
++			gUggClkC0 = { apcs, pll, cfg, pll_l, true };
++			gUggC0Mhz = (int)mhz;
+ 			int target_l = 0;
+ 			(void)PE_parse_boot_argn("ugg_c0_l", &target_l, sizeof(target_l));
+-			if (target_l != 0 && (target_l < 52 || target_l > 63)) {
+-				IOLog("UGG CPU CLK: c0 boost rejected ugg_c0_l=%d (safe range 52..63)\n", target_l);
+-			} else if (target_l > (int)pll_l && src == 5u && hid == 1u &&
+-			    (mode & 0x7u) == 0x7u && (st & 0x10000u) != 0u &&
+-			    pll_m == 0u && pll_n == 1u) {
+-				uint32_t orig_cfg = cfg, orig_l = pll_l;
+-				uint32_t safe_cfg = (orig_cfg & ~0x71fu) | 0x403u; /* GPLL0 / 2 = 400 MHz */
+-				*(volatile uint32_t *)(apcs + 0x54) = safe_cfg;
+-				__builtin_arm_dsb(DSB_SY);
+-				*(volatile uint32_t *)(apcs + 0x50) = 1u;
+-				__builtin_arm_dsb(DSB_SY);
+-				unsigned us_mux = 0;
+-				while ((*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u && us_mux < 200u) {
+-					delay(1);
+-					us_mux++;
+-				}
+-				if ((*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u) {
+-					IOLog("UGG CPU CLK: c0 boost mux-to-GPLL0 timeout\n");
+-				} else {
+-					*(volatile uint32_t *)(pll + 0x00) = mode & ~0x1u; /* clear OUTCTRL */
+-					__builtin_arm_dsb(DSB_SY);
+-					delay(5);
+-					*(volatile uint32_t *)(pll + 0x00) = mode & ~0x7u; /* hold reset */
+-					__builtin_arm_dsb(DSB_SY);
+-					delay(10);
+-					*(volatile uint32_t *)(pll + 0x04) = (uint32_t)target_l;
+-					__builtin_arm_dsb(DSB_SY);
+-					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x2u; /* BYPASSNL */
+-					__builtin_arm_dsb(DSB_SY);
+-					delay(5);
+-					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x6u; /* RESET_N */
+-					__builtin_arm_dsb(DSB_SY);
+-					unsigned us_lock = 0;
+-					while ((*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) == 0u && us_lock < 2000u) {
+-						delay(1);
+-						us_lock++;
+-					}
+-					bool locked = (*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) != 0u;
+-					if (!locked) {
+-						*(volatile uint32_t *)(pll + 0x00) = mode & ~0x7u;
+-						__builtin_arm_dsb(DSB_SY);
+-						delay(10);
+-						*(volatile uint32_t *)(pll + 0x04) = orig_l;
+-						__builtin_arm_dsb(DSB_SY);
+-						*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x2u;
+-						__builtin_arm_dsb(DSB_SY);
+-						delay(5);
+-						*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x6u;
+-						__builtin_arm_dsb(DSB_SY);
+-						for (unsigned r = 0; r < 2000u && (*(volatile uint32_t *)(pll + 0x1c) & 0x10000u) == 0u; r++)
+-							delay(1);
+-					}
+-					*(volatile uint32_t *)(pll + 0x00) = (mode & ~0x7u) | 0x7u; /* OUTCTRL */
+-					__builtin_arm_dsb(DSB_SY);
+-					delay(5);
+-					*(volatile uint32_t *)(apcs + 0x54) = orig_cfg;
+-					__builtin_arm_dsb(DSB_SY);
+-					*(volatile uint32_t *)(apcs + 0x50) = 1u;
+-					__builtin_arm_dsb(DSB_SY);
+-					for (unsigned r = 0; r < 200u && (*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u; r++)
+-						delay(1);
+-					uint32_t n_l = *(volatile uint32_t *)(pll + 0x04);
+-					uint32_t n_st = *(volatile uint32_t *)(pll + 0x1c);
+-					uint32_t n_mhz = n_l * 19200u / 1000u;
+-					IOLog("UGG CPU CLK: c0 boost %s L=%u->%u est=%uMHz st=%#x (%uus/%uus)\n",
+-					    locked ? "OK" : "ROLLBACK", orig_l, n_l, n_mhz, n_st, us_mux, us_lock);
+-				}
++			if (target_l >= 52 && target_l <= 63 && target_l != (int)pll_l) {
++				(void)ugg_pll_set_l(&gUggClkC0, (uint32_t)target_l, "c0", true);
++				gUggC0Mhz = (int)(gUggClkC0.cur_l * 19200u / 1000u);
+ 			}
+ 		}
+ 		if (i == 2u) {
+@@ -235,7 +444,7 @@ ugg_cpu_clock_probe(void)
+ 				__builtin_arm_dsb(DSB_SY);
+ 				unsigned us = 0;
+ 				while ((*(volatile uint32_t *)(apcs + 0x50) & 1u) != 0u && us < 200u) {
+-					delay(1);
++					ugg_spin_us(1);
+ 					us++;
+ 				}
+ 				uint32_t ncmd = *(volatile uint32_t *)(apcs + 0x50);
+@@ -254,7 +463,16 @@ ugg_cpu_clock_probe(void)
+ 		uint32_t e1 = *(volatile uint32_t *)(efuse + 0x130);
+ 		IOLog("UGG CPU EFUSE: 0xa412c=%#x 0xa4130=%#x\n", e0, e1);
+ 	}
++	ugg_tsens_init(efuse);
+ 	santoni_pmic_cpu_probe();
++	int dvfs = 1;
++	(void)PE_parse_boot_argn("ugg_dvfs", &dvfs, sizeof(dvfs));
++	if (dvfs != 0 && (gUggClkC1.ready || gUggClkC0.ready)) {
++		thread_t dt;
++		if (kernel_thread_start(&ugg_dvfs_thread, NULL, &dt) == KERN_SUCCESS) {
++			thread_deallocate(dt);
++		}
++	}
+ }
+ #endif
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6a982dd..db0a9fc 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -71,6 +71,8 @@ class AppleARMBacklight;
+ static AppleCLCD *sweet_cons_fb;
+ #if defined(SANTONI)
+ static AppleCLCD *gUggBLFB;
++extern "C" volatile uint32_t gUggUiActivityGen;
++volatile uint32_t gUggUiActivityGen;
+ #endif
+ static void sweet_cons_show(void);
+ class OSDictionary;
+@@ -236,7 +238,8 @@ public:
+ 	static void   blWork(thread_call_param_t p0, thread_call_param_t p1);
+ 	bool          fDsiBroken;
+ 	bool          fBlWrctrldDone;
+-	bool          fDsiTriedHS;
++	bool          fBlPending;
++	volatile uint32_t *fUggIntf1;
+ 	uint32_t      fDsiFails;
+ 	uint32_t      fDsiMaxLevel;
+ 	uint32_t      fDsiLP;
+@@ -620,7 +623,8 @@ AppleCLCD::start(IOService *provider)
+ 	fDsiBufPhys = 0;
+ 	fDsiBroken = false;
+ 	fBlWrctrldDone = false;
+-	fDsiTriedHS = false;
++	fBlPending = false;
++	fUggIntf1 = NULL;
+ 	fDsiFails = 0;
+ 	fDsiMaxLevel = 0xffu;
+ 	fDsiLP = 1u;
+@@ -664,6 +668,7 @@ AppleCLCD::start(IOService *provider)
+ 					    fBlWL != NULL && fBlTimer != NULL &&
+ 					    fBlWL->addEventSource(fBlTimer) == kIOReturnSuccess) {
+ 						fDsi = dsi;
++						fUggIntf1 = (volatile uint32_t *)ml_io_map(0x01a6b000, 0x1000);
+ 						setProperty("IOMFBBrightnessLevel",
+ 						    (unsigned long long)((((uint64_t)fBlLevel * 450ULL) / 255ULL) << 16), 32);
+ 						AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
+@@ -1202,6 +1207,9 @@ AppleCLCD::swap(const uint8_t *rec)
+ 			sweet_hold(held[i], true);
+ 		}
+ 	}
++#if defined(SANTONI)
++	__atomic_fetch_add(&gUggUiActivityGen, 1u, __ATOMIC_RELAXED);
++#endif
+ 	IOLockLock(fLock);
+ 	if (fDirty) ++fReplaced;
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+@@ -1494,6 +1502,22 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+ 		memcpy(p + 4, payload, len);
+ 	}
+ 	sweet_dcache_clean((vm_offset_t)(uintptr_t)p, 64);
++#if defined(SANTONI)
++	/* Sync DSI0 BLLP command injection to vertical blanking via MDP5 INTF1 scanline
++	 * counter (0x01a6b8b0) so toggling CMD_MODE_EN never collides with active scanout. */
++	if (fUggIntf1 != NULL) {
++		uint32_t l0 = fUggIntf1[0x8b0 / 4] & 0x1fffu;
++		if (l0 < 1276u) {
++			for (unsigned w = 0; w < 340u; w++) { /* <= 17 ms (~1 frame) */
++				uint32_t cur = fUggIntf1[0x8b0 / 4] & 0x1fffu;
++				if (cur >= 1276u || cur < 4u || cur < l0) {
++					break;
++				}
++				IODelay(50);
++			}
++		}
++	}
++#endif
+ 	uint32_t ctrl = dsi_rd(fDsi, 0x004), trig = dsi_rd(fDsi, 0x084);
+ 	if ((trig & 7) != 4) {
+ 		dsi_wr(fDsi, 0x084, (trig & ~7u) | 4);  /* DMA trigger: software */
+@@ -1541,13 +1565,7 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+ 	}
+ #if defined(SANTONI)
+ 	if (!done) {
+-		++fDsiFails;
+-		if (fDsiFails >= 2u && fDsiLP != 0u && !fDsiTriedHS) {
+-			fDsiLP = 0u;
+-			fDsiTriedHS = true;
+-			fDsiFails = 0u;
+-			IOLog("UGG BL: DSI0 LP CMD_DMA timed out 2x; switching to HS mode\n");
+-		} else if (fDsiFails >= 3u) {
++		if (++fDsiFails >= 3u) {
+ 			fDsiBroken = true;
+ 			IOLog("UGG BL: DSI0 CMD_DMA timed out 3x; disabling panel DCS writes (safe)\n");
+ 		}
+@@ -1584,7 +1602,7 @@ AppleCLCD::setPanelLevel(uint32_t level)
+ 	IOLockLock(fBlLock);
+ 	if (!fBlWrctrldDone) {
+ 		fBlWrctrldDone = true;
+-		int wrctrld = 1;
++		int wrctrld = 0; /* UGG panel accepts DCS 0x51 directly; opt-in uggbl_wrctrld=1 */
+ 		(void)PE_parse_boot_argn("uggbl_wrctrld", &wrctrld, sizeof(wrctrld));
+ 		if (wrctrld != 0) {
+ 			bool wdone = dsiDcsShort(0x53u, 0x24u);
+@@ -1617,10 +1635,17 @@ AppleCLCD::queueBacklightLevel(uint32_t level, bool updateBacklight)
+ 	if (level < 1u) level = 1u;
+ 	if (level > 0xffu) level = 0xffu;
+ 	IOLockLock(fLock);
++	bool changed = (fBlLevel != level);
+ 	fBlLevel = level;
++	bool needArm = !fBlPending && (level != fBlSent);
++	if (needArm) {
++		fBlPending = true;
++	}
+ 	IOLockUnlock(fLock);
+-	setProperty("IOMFBBrightnessLevel",
+-	    (unsigned long long)((((uint64_t)level * 450ULL) / 255ULL) << 16), 32);
++	if (changed) {
++		setProperty("IOMFBBrightnessLevel",
++		    (unsigned long long)((((uint64_t)level * 450ULL) / 255ULL) << 16), 32);
++	}
+ 	if (updateBacklight && fBacklight != NULL) {
+ 		uint32_t target = level;
+ 		if (!fBacklight->fLinear) {
+@@ -1628,13 +1653,18 @@ AppleCLCD::queueBacklightLevel(uint32_t level, bool updateBacklight)
+ 			while ((r + 1u) * (r + 1u) <= sq) r++;
+ 			target = r < 1u ? 1u : (r > 255u ? 255u : r);
+ 		}
+-		fBacklight->fTarget = target;
+-		fBacklight->publishLevel(target);
++		if (fBacklight->fTarget != target) {
++			fBacklight->fTarget = target;
++			fBacklight->publishLevel(target);
++		}
+ 	}
+-	if (fBlTimer != NULL) {
+-		fBlTimer->setTimeoutUS(1);
+-	} else if (fBlCall != NULL) {
+-		thread_call_enter(fBlCall);
++	if (needArm) {
++		/* Coalesce slider drag bursts to <= 30 Hz so DSI0 BLLP never saturates. */
++		if (fBlTimer != NULL) {
++			fBlTimer->setTimeoutMS(33);
++		} else if (fBlCall != NULL) {
++			thread_call_enter(fBlCall);
++		}
+ 	}
+ #else
+ 	(void)level; (void)updateBacklight;
+@@ -1692,13 +1722,31 @@ void
+ AppleCLCD::blWork(thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)p0;
+-	IOLockLock(fb->fLock);
+-	uint32_t level = fb->fBlLevel;
+-	bool off = fb->fPowerOff;
+-	IOLockUnlock(fb->fLock);
+-	if (!off && level != fb->fBlSent) {
++	for (;;) {
++		IOLockLock(fb->fLock);
++		uint32_t level = fb->fBlLevel;
++		bool off = fb->fPowerOff;
++		if (off || level == fb->fBlSent) {
++			fb->fBlPending = false;
++			IOLockUnlock(fb->fLock);
++			return;
++		}
++		IOLockUnlock(fb->fLock);
+ 		fb->fBlSent = level;
+ 		fb->setPanelLevel(level);
++		IOLockLock(fb->fLock);
++		bool more = !fb->fPowerOff && (fb->fBlLevel != fb->fBlSent);
++		if (!more) {
++			fb->fBlPending = false;
++		}
++		IOLockUnlock(fb->fLock);
++		if (!more) {
++			return;
++		}
++		if (fb->fBlTimer != NULL) {
++			fb->fBlTimer->setTimeoutMS(33);
++			return;
++		}
+ 	}
+ }
+ 
+@@ -1795,11 +1843,14 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 			return kIOReturnSuccess;
+ 		}
+ 		uint32_t lvl = v < 1 ? 1u : ((uint32_t)v > maxLvl ? maxLvl : (uint32_t)v);
++		bool tgtChanged = (fTarget != lvl);
+ 		fTarget = lvl;
+ 		uint32_t hw = fLinear ? lvl : (uint32_t)(((uint64_t)lvl * lvl) / maxLvl);
+ 		if (hw < 1u) hw = 1u;
+ 		if (hw > maxLvl) hw = maxLvl;
+-		publishLevel(lvl);
++		if (tgtChanged) {
++			publishLevel(lvl);
++		}
+ 		fFB->queueBacklightLevel(hw, false);
+ 	}
+ #else
