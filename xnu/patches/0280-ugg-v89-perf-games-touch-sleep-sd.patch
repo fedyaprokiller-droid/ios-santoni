@@ -158,7 +158,7 @@ index 54c9c7d..467fdb5 100644
   {.reg=0xe38e,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* PC_GS_PARAM */
   {.reg=0xe38f,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* PC_HS_PARAM */
 diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
-index 5876f2f..93d601c 100644
+index 5876f2f..bf9f277 100644
 --- a/bsd/dev/santoni_sdhci.c
 +++ b/bsd/dev/santoni_sdhci.c
 @@ -67,6 +67,8 @@
@@ -375,7 +375,7 @@ index 5876f2f..93d601c 100644
  		}
  		if (poll_now) {
  			struct santoni_touch_point pts[10];
-@@ -6747,8 +6782,685 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+@@ -6747,8 +6782,688 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
  			}
  		}
  
@@ -443,11 +443,11 @@ index 5876f2f..93d601c 100644
 +	volatile uint32_t *g = (volatile uint32_t *)ugg_sd.gcc;
 +	/* Enable AHB (+0x1c) and APPS (+0x18) branch clocks first. */
 +	g[0x1cu / 4] |= 1u;
-+	__builtin_arm_dsb(DSB_SY);
++	__asm__ volatile("dsb sy" ::: "memory");
 +	for (unsigned i = 0; i < 500u && (g[0x1cu / 4] & GCC_CBCR_CLK_OFF); i++)
 +		santoni_udelay(1);
 +	g[0x18u / 4] |= 1u;
-+	__builtin_arm_dsb(DSB_SY);
++	__asm__ volatile("dsb sy" ::: "memory");
 +
 +	/* Program SDCC2 APPS RCG (exact same layout as SDCC1). */
 +	g[0x0cu / 4] = r->m;
@@ -457,9 +457,9 @@ index 5876f2f..93d601c 100644
 +	cfg &= ~(GCC_CFG_DIV_MASK | GCC_CFG_SEL_MASK | GCC_CFG_MODE_MASK);
 +	cfg |= r->cfg;
 +	g[0x08u / 4] = cfg;
-+	__builtin_arm_dsb(DSB_SY);
++	__asm__ volatile("dsb sy" ::: "memory");
 +	g[0x04u / 4] |= GCC_CMD_UPDATE;
-+	__builtin_arm_dsb(DSB_SY);
++	__asm__ volatile("dsb sy" ::: "memory");
 +	for (unsigned i = 0; i < 1000u && (g[0x04u / 4] & GCC_CMD_UPDATE); i++)
 +		santoni_udelay(1);
 +	for (unsigned i = 0; i < 500u && (g[0x18u / 4] & GCC_CBCR_CLK_OFF); i++)
@@ -487,8 +487,11 @@ index 5876f2f..93d601c 100644
 +	for (unsigned i = 0; i < 5000u; i++) {
 +		uint32_t p = ugg_sd_core_rd(CORE_PWRCTL_STATUS) & CORE_PWRCTL_INT_MASK;
 +		if (p) {
++			uint32_t ack = 0;
++			if (p & (CORE_PWRCTL_BUS_ON | CORE_PWRCTL_BUS_OFF)) ack |= CORE_PWRCTL_BUS_SUCCESS;
++			if (p & (CORE_PWRCTL_IO_LOW | CORE_PWRCTL_IO_HIGH)) ack |= CORE_PWRCTL_IO_SUCCESS;
 +			ugg_sd_core_wr(CORE_PWRCTL_CLEAR, p);
-+			ugg_sd_core_wr(CORE_PWRCTL_CTL, CORE_PWRCTL_CTL_SUCCESS);
++			ugg_sd_core_wr(CORE_PWRCTL_CTL, ack);
 +			break;
 +		}
 +		santoni_udelay(1);
@@ -645,7 +648,7 @@ index 5876f2f..93d601c 100644
 +	}
 +	/* Switch SDCC2 vendor core into HC mode and reset HC. */
 +	ugg_sd_core_wr(CORE_HC_MODE, ugg_sd_core_rd(CORE_HC_MODE) | 1u);
-+	__builtin_arm_dsb(DSB_SY);
++	__asm__ volatile("dsb sy" ::: "memory");
 +	if (!ugg_sd_reset(0x01u)) {
 +		printf("UGG SD: HC reset timeout\n");
 +		return false;
@@ -921,7 +924,7 @@ index 5876f2f..93d601c 100644
 +	if (!ugg_sd.present || pnblks == 0) return ENXIO;
 +	uint64_t part_bytes = pnblks * UGG_SD_BLOCK;
 +	vm_offset_t bounce = 0;
-+	if (kmem_alloc(kernel_map, &bounce, UGG_SD_BOUNCE_BYTES, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
++	if (kmem_alloc(kernel_map, &bounce, UGG_SD_BOUNCE_BYTES, KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
 +		return ENOMEM;
 +	int error = 0;
 +	while (uio_resid(uio) > 0) {
@@ -1016,7 +1019,7 @@ index 5876f2f..93d601c 100644
 +	ugg_sd.regs = ml_io_map(UGG_SDCC2_PHYS, UGG_SDCC2_SIZE);
 +	ugg_sd.gcc = ml_io_map(UGG_GCC_SDCC2_PHYS, UGG_GCC_SDCC2_SIZE);
 +	ugg_sd.cd_gpio = ml_io_map(TLMM_BASE_PHYS + UGG_SDCC2_CD_GPIO * 0x1000UL, 0x1000UL);
-+	if (kmem_alloc(kernel_map, &ugg_sd.bounce, UGG_SD_BOUNCE_BYTES, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
++	if (kmem_alloc(kernel_map, &ugg_sd.bounce, UGG_SD_BOUNCE_BYTES, KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
 +		ugg_sd.bounce = 0;
 +	if (!ugg_sd.regs || !ugg_sd.gcc || !ugg_sd.bounce) {
 +		lck_mtx_unlock(&ugg_sd_lock);
@@ -1061,7 +1064,7 @@ index 5876f2f..93d601c 100644
  }
  
  static void
-@@ -6764,6 +7476,9 @@ santoni_keys_start(void)
+@@ -6764,6 +7479,9 @@ santoni_keys_start(void)
  	if (kernel_thread_start(santoni_keys_thread, NULL, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}
