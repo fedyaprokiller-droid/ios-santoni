@@ -1,0 +1,262 @@
+name: rootfs
+
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: HFS+ image size argument for mkiosroot.sh
+        default: "16G"
+      wallpapers:
+        description: Convert stock HEIC wallpapers to PNG and patch wallpaper metadata
+        type: boolean
+        default: true
+      gpu_gles:
+        description: Install libsantoni-eagl.dylib + libsantoni-ui-loader.dylib from the newest gles CI artifact
+        type: boolean
+        default: true
+      runner:
+        description: Linux runner label
+        default: "ubuntu-latest"
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  IPSW_URL: "https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw"
+  IPSW_SIZE: "6171035648"
+  WORK: /mnt/iosroot
+
+concurrency:
+  group: rootfs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rootfs:
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare work directory and report disk space
+        run: |
+          set -euo pipefail
+          df -h / /mnt /home 2>/dev/null || df -h
+          # Use the large /mnt volume on GitHub-hosted Linux runners.
+          sudo mkdir -p /mnt
+          sudo rm -rf "$WORK"
+          sudo install -d -o "$(id -u)" -g "$(id -g)" "$WORK"
+          df -h "$WORK"
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            hfsprogs rsync libarchive-tools curl python3 ca-certificates \
+            android-sdk-libsparse-utils git g++ cmake make pkg-config \
+            libfuse3-dev libbz2-dev zlib1g-dev libheif-examples libheif-plugin-libde265 zstd unzip
+          export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
+          for t in mkfs.hfsplus fsck.hfsplus bsdtar rsync img2simg zstd unzip heif-convert; do
+            command -v "$t" || echo "WARN: missing $t"
+          done
+
+      - name: Build apfs-fuse
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git clone --recursive --depth 1 https://github.com/sgan81/apfs-fuse.git
+          cmake -S apfs-fuse -B apfs-fuse/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build apfs-fuse/build -j"$(nproc)"
+          APFS=$(find apfs-fuse/build -maxdepth 3 -type f -name apfs-fuse -perm -u+x | head -1)
+          test -n "$APFS"
+          sudo install -m 0755 "$APFS" /usr/local/bin/apfs-fuse
+          ls -la /usr/local/bin/apfs-fuse
+
+      - name: Download and verify iOS 16.7.16 IPSW
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          curl -fL --retry 5 --retry-delay 5 -C - -o ipsw.ipsw "$IPSW_URL"
+          SIZE=$(stat -c%s ipsw.ipsw)
+          echo "IPSW size: $SIZE"
+          test "$SIZE" = "$IPSW_SIZE"
+
+      - name: Extract DMGs and normalize IM4P wrappers
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          mkdir -p dmgs
+          bsdtar -xf ipsw.ipsw -C dmgs --include="*.dmg"
+          rm -f ipsw.ipsw
+          ls -laS dmgs | head
+          python3 -I - <<'EOF'
+          import struct, os, glob
+          def find_container(path):
+              with open(path, 'rb') as f:
+                  f.seek(0, 2); size = f.tell()
+                  f.seek(max(0, size - 512)); tail = f.read(512)
+                  f.seek(0); head = f.read(1 << 20)
+              if tail[:4] == b'koly':
+                  print(path, ': UDIF -> keep'); return None
+              start = 0
+              while True:
+                  j = head.find(b'NXSB', start)
+                  if j < 0: break
+                  x = j - 32
+                  if x >= 0:
+                      oid = struct.unpack('<Q', head[x+8:x+16])[0]
+                      bs = struct.unpack('<I', head[x+36:x+40])[0]
+                      bc = struct.unpack('<Q', head[x+40:x+48])[0]
+                      if oid == 1 and bs == 4096 and bc * bs == size - x:
+                          return x
+                  start = j + 1
+              return None
+          for path in sorted(glob.glob('dmgs/*.dmg')):
+              x = find_container(path)
+              if x is None: continue
+              if x == 0:
+                  print(path, ': raw APFS, ok'); continue
+              with open(path, 'rb') as f, open(path + '.apfs', 'wb') as out:
+                  f.seek(x)
+                  while True:
+                      c = f.read(1 << 24)
+                      if not c: break
+                      out.write(c)
+              os.replace(path + '.apfs', path)
+              print(path, ': stripped', x, 'bytes')
+          EOF
+
+      - name: Build HFS+ rootfs image (mkiosroot.sh)
+        run: |
+          set -euo pipefail
+          export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
+          cd "$WORK"
+          sed 's/\r$//' "$GITHUB_WORKSPACE/tools/mkiosroot.sh" > mkiosroot.run.sh
+          OS=$(ls dmgs/087-86698-*.dmg | head -1)
+          SYSOS=$(ls dmgs/087-86593-*.dmg | head -1)
+          APPOS=$(ls dmgs/087-86622-*.dmg | head -1)
+          echo "OS=$OS SYSOS=$SYSOS APPOS=$APPOS SIZE=${{ inputs.size }}"
+          bash mkiosroot.run.sh "$OS" "$SYSOS" "$APPOS" "$WORK/iosroot.img" "${{ inputs.size }}"
+          ls -la "$WORK/iosroot.img"
+          du -h "$WORK/iosroot.img"
+          rm -rf "$WORK/dmgs" "$WORK/apfs-fuse"
+          df -h "$WORK"
+
+      - name: Fetch EAGL/loader libraries from newest gles CI artifact
+        if: ${{ inputs.gpu_gles }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          GD="$WORK/gpu-gles"
+          mkdir -p "$GD"
+          curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" -o "$GD/artifacts.json"
+          python3 - "$GD/artifacts.json" > "$GD/url" <<'EOF'
+          import json, sys
+          arts = json.load(open(sys.argv[1])).get("artifacts", [])
+          arts = [a for a in arts if not a.get("expired") and a.get("name", "").startswith("santoni-graphics-gles-")]
+          arts.sort(key=lambda a: (a.get("created_at", ""), a.get("id", 0)), reverse=True)
+          if not arts:
+              sys.exit("no non-expired santoni-graphics-gles-* artifact found")
+          print(arts[0]["name"], file=sys.stderr)
+          print(arts[0]["archive_download_url"])
+          EOF
+          curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -o "$GD/gles.zip" "$(cat "$GD/url")"
+          unzip -q -o "$GD/gles.zip" -d "$GD/art"
+          EAGL=$(find "$GD/art" -type f -name libsantoni-eagl.dylib | head -1)
+          LOADER=$(find "$GD/art" -type f -name libsantoni-ui-loader.dylib | head -1)
+          test -n "$EAGL" -a -n "$LOADER"
+          cp "$EAGL" "$LOADER" "$GD/"
+          ls -la "$GD"
+          sha256sum "$GD/libsantoni-eagl.dylib" "$GD/libsantoni-ui-loader.dylib"
+
+      - name: Mount image, apply SWEET tweaks, fsck stubs and rootfs patches
+        run: |
+          set -euo pipefail
+          export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
+          MNT="$WORK/mnt"
+          sudo mkdir -p "$MNT"
+          sudo mount -t hfsplus -o loop,force "$WORK/iosroot.img" "$MNT"
+          cleanup() { sync; sudo umount "$MNT" 2>/dev/null || true; }
+          trap cleanup EXIT
+          sed -i 's/\r$//' "$GITHUB_WORKSPACE/tools/sweet-root-tweaks.py" "$GITHUB_WORKSPACE/tools/patch_ugg_rootfs.sh"
+          sudo python3 "$GITHUB_WORKSPACE/tools/sweet-root-tweaks.py" "$MNT"
+          sudo python3 -I - "$MNT" <<'EOF'
+          import plistlib, os, sys
+          root = sys.argv[1]
+          path = root + '/System/Library/xpc/launchd.plist'
+          st = os.stat(path)
+          pl = plistlib.loads(open(path, 'rb').read())
+          removed = []
+          for key in list(pl):
+              jobs = pl[key]
+              if not isinstance(jobs, dict):
+                  continue
+              for l in list(jobs):
+                  job = jobs[l]
+                  if not isinstance(job, dict):
+                      continue
+                  text = ' '.join(str(a) for a in (job.get('ProgramArguments') or [])) + ' ' + str(job.get('Program') or '')
+                  if 'fsck' in l.lower() or 'fsck' in text.lower():
+                      removed.append((key, l)); del jobs[l]
+          open(path, 'wb').write(plistlib.dumps(pl, fmt=plistlib.FMT_BINARY))
+          os.chown(path, st.st_uid, st.st_gid); os.chmod(path, st.st_mode & 0o7777)
+          print('removed fsck jobs:', removed)
+          EOF
+          for f in fsck fsck_apfs; do
+            if [ -e "$MNT/sbin/$f" ]; then
+              sudo cp -f "$MNT/sbin/mount" "$MNT/sbin/$f"
+              sudo chown 0:0 "$MNT/sbin/$f"; sudo chmod 755 "$MNT/sbin/$f"
+              echo "stubbed /sbin/$f"
+            fi
+          done
+          ARGS=()
+          if [ "${{ inputs.wallpapers }}" = "true" ]; then ARGS+=(--wallpapers); fi
+          if [ -f "$WORK/gpu-gles/libsantoni-eagl.dylib" ] && [ -f "$WORK/gpu-gles/libsantoni-ui-loader.dylib" ]; then
+            ARGS+=(--gpu-gles-dir "$WORK/gpu-gles")
+          fi
+          echo "patch_ugg_rootfs.sh ${ARGS[*]}"
+          sudo bash "$GITHUB_WORKSPACE/tools/patch_ugg_rootfs.sh" "$MNT" "${ARGS[@]}"
+          sync
+          sudo umount "$MNT"
+          trap - EXIT
+
+      - name: Finalize image, fsck and convert to Android sparse image
+        run: |
+          set -euo pipefail
+          export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
+          cd "$WORK"
+          sudo fsck.hfsplus -fy iosroot.img || true
+          sudo fsck.hfsplus -fn iosroot.img
+          img2simg iosroot.img iosroot.simg
+          ls -la iosroot.img iosroot.simg
+          rm -f iosroot.img
+          zstd -T0 -3 -f iosroot.simg -o iosroot.simg.zst
+          sha256sum iosroot.simg.zst > iosroot.simg.zst.sha256
+          cat iosroot.simg.zst.sha256
+          rm -f iosroot.simg
+          {
+            echo "commit=$GITHUB_SHA"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "size_input=${{ inputs.size }}"
+            echo "wallpapers=${{ inputs.wallpapers }}"
+            echo "gpu_gles=${{ inputs.gpu_gles }}"
+            echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > build-info.txt
+          ls -la "$WORK"
+          df -h "$WORK"
+
+      - name: Upload compressed sparse rootfs image
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios16-root-santoni-simg-${{ github.sha }}
+          path: |
+            /mnt/iosroot/iosroot.simg.zst
+            /mnt/iosroot/iosroot.simg.zst.sha256
+            /mnt/iosroot/build-info.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
