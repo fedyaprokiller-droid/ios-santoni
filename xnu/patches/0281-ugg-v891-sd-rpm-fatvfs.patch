@@ -1,0 +1,1256 @@
+Subject: [PATCH 0281] ugg/v89.1: fix Wi-Fi+microSD RPM SMD collision + built-in FAT16/FAT32/exFAT VFS (uggfat)
+
+1. Switch ugg_sd_probe_card_locked() from legacy santoni_rpm_ldo() to locked
+   shared ugg_qcom_rpm_vote() (exported by ugg_wcnss.c) and delay initial SD
+   probe by 6 s so WCNSS finishes Stage-2 rpm_requests open cleanly. Fixes both
+   Wi-Fi (MX=1 CX=1 L5..L19=1) and microSD PM8937 L11/L12 2.95 V rails.
+2. Add built-in read-only FAT16 / FAT32 (+VFAT LFN) / exFAT VFS ("uggfat")
+   registered via vfs_fsadd() so /Volumes/SDCard mounts natively on monolithic
+   iOS 16 XNU without needing external msdosfs/exfat/lifs kexts.
+
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -67,5 +67,18 @@
++#include <sys/mount_internal.h>
++#include <sys/vnode_internal.h>
++#include <sys/ubc_internal.h>
++#include <sys/ioccom.h>
++#include <sys/namei.h>
++#include <sys/dirent.h>
++#include <sys/stat.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
++#include <sys/unistd.h>
++#include <mach/upl.h>
++extern bool ugg_qcom_rpm_vote(uint32_t rsc, uint32_t rsc_id, uint32_t uv,
++    bool has_uv, uint32_t ma, const char *label);
+ SYSCTL_DECL(_kern_ugg);
+ extern volatile uint32_t gUggTouchActivityGen;
+ volatile uint32_t gUggTouchActivityGen;
+ extern volatile uint32_t gUggDisplayOff;
+ static uint32_t santoni_i2c_half_us = 3u;
+@@ -7041,6 +7054,7 @@ ugg_sd_probe_card_locked(void)
+ 	if (!ugg_sd.mapped) return false;
+ 
+-	/* Vote PM8937 L11 (2.95 V VDD) + L12 (2.95 V VDD-IO) on demand via RPM SMD. */
+-	bool l11 = santoni_rpm_ldo(11u, 2950000u);
+-	bool l12 = santoni_rpm_ldo(12u, 2950000u);
++	/* Vote PM8937 L11 (2.95 V VDD) + L12 (2.95 V VDD-IO) via locked shared ugg_wcnss RPM SMD.
++	 * Never call legacy santoni_rpm_ldo() which collides with WCNSS rpm_requests FIFO! */
++	bool l11 = ugg_qcom_rpm_vote(0x616f646cu, 11u, 2950000u, true, 800u, "sd_L11_vdd");
++	bool l12 = ugg_qcom_rpm_vote(0x616f646cu, 12u, 2950000u, true,  22u, "sd_L12_io");
+ 	delay_for_interval(15, NSEC_PER_MSEC);
+@@ -7406,14 +7420,1210 @@
+ SYSCTL_PROC(_kern_ugg, OID_AUTO, sd_rescan, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+     NULL, 0, ugg_sd_rescan_sysctl, "I", "Trigger UGG microSD card rescan");
+ 
++
++/* -----------------------------------------------------------------------------
++ * UGG v89.1: Built-In Read-Only FAT16 / FAT32 (+VFAT LFN) / exFAT VFS ("uggfat")
++ * Monolithic iOS 16 XNU has no msdosfs/exfat/lifs kexts loaded, so this self-
++ * contained VFS registers via vfs_fsadd("uggfat") and reads directly from
++ * ugg_sd (SDCC2 microSD), exposing all media/files/IPAs at /Volumes/SDCard
++ * owned by mobile (uid=501, gid=501) for Files, UGGMedia, IPAInstaller, and xferd.
++ * ----------------------------------------------------------------------------- */
++#define UGG_FAT_MAX_NODES   512u
++#define UGG_FAT_IOBUF_BYTES (64u * 1024u)
++#define UGG_FAT_COPY_BYTES  (32u * 1024u)
++#define UGG_FAT_ALLOC_BYTES (UGG_FAT_IOBUF_BYTES + UGG_FAT_COPY_BYTES)
++#define UGG_FAT_UID         501u
++#define UGG_FAT_GID         501u
++
++enum ugg_fat_kind {
++	UGG_FS_NONE  = 0,
++	UGG_FS_FAT16 = 1,
++	UGG_FS_FAT32 = 2,
++	UGG_FS_EXFAT = 3,
++};
++
++struct ugg_fat_node {
++	bool used;
++	bool is_dir;
++	bool is_root;
++	bool no_fat_chain;      /* exFAT GeneralSecondaryFlags bit 1 */
++	uint32_t first_cluster;
++	uint64_t size;
++	uint64_t fileid;
++	uint64_t parent_fileid;
++	long mtime;
++	vnode_t vp;
++	uint32_t vid;
++};
++
++struct ugg_fat_dirent_info {
++	char name[256];
++	bool is_dir;
++	bool no_fat_chain;
++	uint32_t first_cluster;
++	uint64_t size;
++	uint64_t fileid;
++	long mtime;
++};
++
++static LCK_GRP_DECLARE(ugg_fat_grp, "ugg_fat");
++static LCK_MTX_DECLARE(ugg_fat_copy_lock, &ugg_fat_grp);
++static LCK_MTX_DECLARE(ugg_fat_lock, &ugg_fat_grp);
++static vfstable_t ugg_fat_vfs_handle;
++static bool ugg_fat_registered;
++
++static struct {
++	bool mounted;
++	mount_t mp;
++	enum ugg_fat_kind kind;
++	uint64_t part_lba;
++	uint64_t part_sectors;
++	uint32_t sec_per_clus;
++	uint32_t clus_bytes;
++	uint64_t fat_lba;
++	uint32_t fat_sectors;
++	uint64_t root_lba;       /* FAT16 fixed root directory LBA */
++	uint32_t root_sectors;   /* FAT16 fixed root directory sectors */
++	uint64_t data_lba;       /* LBA of cluster 2 */
++	uint32_t root_cluster;   /* FAT32 / exFAT root dir cluster */
++	uint32_t total_clusters;
++	uint8_t *iobuf;          /* 64 KiB SD I/O buffer under ugg_fat_lock */
++	uint8_t *copybuf;        /* 32 KiB uiomove buffer under ugg_fat_copy_lock */
++	uint64_t fat_cache_lba;
++	uint8_t fat_cache[512];
++	uint8_t scan_sec[512];   /* dir-scan scratch under ugg_fat_lock (keeps stack tiny) */
++	uint16_t scan_lfn[260];
++	uint16_t scan_exname[256];
++	struct ugg_fat_dirent_info scan_di;
++	struct ugg_fat_node nodes[UGG_FAT_MAX_NODES];
++} ugg_fat;
++
++static inline uint16_t ugg_le16(const uint8_t *p)
++{
++	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
++}
++static inline uint32_t ugg_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++static inline uint64_t ugg_le64(const uint8_t *p)
++{
++	return (uint64_t)ugg_le32(p) | ((uint64_t)ugg_le32(p + 4) << 32);
++}
++
++static int
++ugg_fat_sd_read(uint64_t abs_lba, uint32_t nsec, void *dst)
++{
++	lck_mtx_lock(&ugg_sd_lock);
++	int err = ugg_sd_pio_rw_locked(abs_lba, nsec, dst, true);
++	lck_mtx_unlock(&ugg_sd_lock);
++	return err;
++}
++
++static int
++ugg_fat_read_fat_sec_locked(uint64_t abs_lba)
++{
++	if (ugg_fat.fat_cache_lba == abs_lba)
++		return 0;
++	int err = ugg_fat_sd_read(abs_lba, 1u, ugg_fat.fat_cache);
++	if (err == 0)
++		ugg_fat.fat_cache_lba = abs_lba;
++	return err;
++}
++
++static uint32_t
++ugg_fat_next_cluster_locked(uint32_t clus, bool no_fat_chain)
++{
++	if (clus < 2u || clus >= ugg_fat.total_clusters + 2u)
++		return 0u;
++	if (no_fat_chain) {
++		uint32_t nxt = clus + 1u;
++		return (nxt < ugg_fat.total_clusters + 2u) ? nxt : 0u;
++	}
++	uint64_t fat_off = (ugg_fat.kind == UGG_FS_FAT16) ? ((uint64_t)clus * 2ull) : ((uint64_t)clus * 4ull);
++	uint64_t sec = ugg_fat.fat_lba + (fat_off >> 9);
++	uint32_t off = (uint32_t)(fat_off & 511u);
++	if (ugg_fat_read_fat_sec_locked(sec) != 0)
++		return 0u;
++	if (ugg_fat.kind == UGG_FS_FAT16) {
++		uint16_t v = ugg_le16(ugg_fat.fat_cache + off);
++		return (v >= 0xfff8u || v < 2u) ? 0u : (uint32_t)v;
++	}
++	uint32_t v = ugg_le32(ugg_fat.fat_cache + off);
++	if (ugg_fat.kind == UGG_FS_FAT32) {
++		v &= 0x0fffffffu;
++		return (v >= 0x0ffffff8u || v < 2u) ? 0u : v;
++	}
++	/* exFAT */
++	return (v >= 0xfffffff8u || v < 2u) ? 0u : v;
++}
++
++static inline uint64_t
++ugg_fat_clus_to_lba(uint32_t clus)
++{
++	return ugg_fat.data_lba + (uint64_t)(clus - 2u) * (uint64_t)ugg_fat.sec_per_clus;
++}
++
++static size_t
++ugg_utf16_to_utf8(const uint16_t *src, size_t n16, char *dst, size_t cap)
++{
++	size_t out = 0;
++	for (size_t i = 0; i < n16 && out + 4 < cap; i++) {
++		uint16_t ch = src[i];
++		if (ch == 0u || ch == 0xffffu)
++			break;
++		if (ch < 0x80u) {
++			dst[out++] = (char)ch;
++		} else if (ch < 0x800u) {
++			dst[out++] = (char)(0xc0u | (ch >> 6));
++			dst[out++] = (char)(0x80u | (ch & 0x3fu));
++		} else {
++			dst[out++] = (char)(0xe0u | (ch >> 12));
++			dst[out++] = (char)(0x80u | ((ch >> 6) & 0x3fu));
++			dst[out++] = (char)(0x80u | (ch & 0x3fu));
++		}
++	}
++	dst[out] = '\0';
++	return out;
++}
++
++static uint8_t
++ugg_fat_sfn_checksum(const uint8_t sfn[11])
++{
++	uint8_t sum = 0;
++	for (int i = 0; i < 11; i++)
++		sum = (uint8_t)(((sum & 1u) ? 0x80u : 0u) + (sum >> 1) + sfn[i]);
++	return sum;
++}
++
++static void
++ugg_fat_format_sfn(const uint8_t e[32], char out[256])
++{
++	bool lower_base = (e[12] & 0x08u) != 0;
++	bool lower_ext = (e[12] & 0x10u) != 0;
++	int b_end = 8;
++	while (b_end > 0 && e[b_end - 1] == ' ') b_end--;
++	int e_end = 3;
++	while (e_end > 0 && e[8 + e_end - 1] == ' ') e_end--;
++	size_t p = 0;
++	for (int i = 0; i < b_end && p + 2 < 256; i++) {
++		uint8_t c = e[i];
++		if (i == 0 && c == 0x05u) c = 0xe5u;
++		if (lower_base && c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
++		out[p++] = (char)c;
++	}
++	if (e_end > 0 && p + 2 < 256) {
++		out[p++] = '.';
++		for (int i = 0; i < e_end && p + 1 < 256; i++) {
++			uint8_t c = e[8 + i];
++			if (lower_ext && c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
++			out[p++] = (char)c;
++		}
++	}
++	out[p] = '\0';
++}
++
++static long
++ugg_dos_time_to_unix(uint16_t ddate, uint16_t dtime)
++{
++	int year = 1980 + ((ddate >> 9) & 0x7f);
++	int mon  = (ddate >> 5) & 0x0f;
++	int day  = ddate & 0x1f;
++	int hr   = (dtime >> 11) & 0x1f;
++	int min  = (dtime >> 5) & 0x3f;
++	int sec  = (dtime & 0x1f) * 2;
++	if (mon < 1 || mon > 12 || day < 1 || day > 31)
++		return 1700000000L;
++	static const int mdays[12] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
++	long days = (long)(year - 1970) * 365L + (long)((year - 1969) / 4) +
++	    (long)mdays[mon - 1] + (long)(day - 1);
++	if (mon > 2 && (year % 4) == 0) days++;
++	return days * 86400L + (long)hr * 3600L + (long)min * 60L + (long)sec;
++}
++
++static bool
++ugg_fat_name_eq(const char *a, const char *b, size_t blen)
++{
++	size_t i = 0;
++	for (; i < blen && a[i] != '\0'; i++) {
++		unsigned char ca = (unsigned char)a[i];
++		unsigned char cb = (unsigned char)b[i];
++		if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
++		if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
++		if (ca != cb) return false;
++	}
++	return i == blen && a[i] == '\0';
++}
++
++/* Probe boot sector at base_lba for FAT16, FAT32, or exFAT. Caller holds ugg_fat_lock. */
++static bool
++ugg_fat_probe_vbr_locked(uint64_t base_lba, uint64_t span_secs)
++{
++	uint8_t *vbr = ugg_fat.scan_sec;
++	if (ugg_fat_sd_read(base_lba, 1u, vbr) != 0)
++		return false;
++	if (vbr[510] != 0x55u || vbr[511] != 0xaau)
++		return false;
++
++	/* 1. exFAT check ("EXFAT   " at +3) */
++	if (memcmp(vbr + 3, "EXFAT   ", 8) == 0) {
++		uint8_t bps_sh = vbr[108];
++		uint8_t spc_sh = vbr[109];
++		if (bps_sh != 9u || spc_sh > 16u) /* 512B sectors, <=32 MiB clusters */
++			return false;
++		uint32_t fat_off = ugg_le32(vbr + 80);
++		uint32_t fat_len = ugg_le32(vbr + 84);
++		uint32_t heap_off = ugg_le32(vbr + 88);
++		uint32_t clus_cnt = ugg_le32(vbr + 92);
++		uint32_t root_cl = ugg_le32(vbr + 96);
++		if (fat_len == 0u || heap_off == 0u || clus_cnt < 2u || root_cl < 2u)
++			return false;
++		ugg_fat.kind = UGG_FS_EXFAT;
++		ugg_fat.part_lba = base_lba;
++		ugg_fat.part_sectors = span_secs;
++		ugg_fat.sec_per_clus = 1u << spc_sh;
++		ugg_fat.clus_bytes = ugg_fat.sec_per_clus * 512u;
++		ugg_fat.fat_lba = base_lba + (uint64_t)fat_off;
++		ugg_fat.fat_sectors = fat_len;
++		ugg_fat.data_lba = base_lba + (uint64_t)heap_off;
++		ugg_fat.root_cluster = root_cl;
++		ugg_fat.total_clusters = clus_cnt;
++		ugg_fat.root_lba = 0;
++		ugg_fat.root_sectors = 0;
++		return true;
++	}
++
++	/* 2. FAT16 / FAT32 BPB check */
++	uint16_t bps = ugg_le16(vbr + 11);
++	uint8_t spc = vbr[13];
++	uint16_t rsvd = ugg_le16(vbr + 14);
++	uint8_t nfats = vbr[16];
++	uint16_t root_ent = ugg_le16(vbr + 17);
++	uint16_t tot16 = ugg_le16(vbr + 19);
++	uint16_t fsz16 = ugg_le16(vbr + 22);
++	uint32_t tot32 = ugg_le32(vbr + 32);
++	uint32_t fsz32 = ugg_le32(vbr + 36);
++	uint32_t root_cl = ugg_le32(vbr + 44);
++	if (bps != 512u || spc == 0u || (spc & (spc - 1u)) != 0u || rsvd == 0u || nfats == 0u || nfats > 4u)
++		return false;
++	uint32_t fsz = fsz16 ? (uint32_t)fsz16 : fsz32;
++	uint32_t tot = tot16 ? (uint32_t)tot16 : tot32;
++	if (fsz == 0u || tot == 0u)
++		return false;
++	uint32_t root_secs = ((uint32_t)root_ent * 32u + 511u) / 512u;
++	uint32_t data_off = (uint32_t)rsvd + (uint32_t)nfats * fsz + root_secs;
++	if (tot <= data_off)
++		return false;
++	uint32_t total_clus = (tot - data_off) / (uint32_t)spc;
++	if (total_clus < 4085u)
++		return false; /* FAT12 unsupported */
++	if (fsz16 == 0u && root_ent == 0u && root_cl >= 2u) {
++		ugg_fat.kind = UGG_FS_FAT32;
++		ugg_fat.root_cluster = root_cl;
++		ugg_fat.root_lba = 0;
++		ugg_fat.root_sectors = 0;
++	} else if (root_ent > 0u) {
++		ugg_fat.kind = UGG_FS_FAT16;
++		ugg_fat.root_cluster = 0;
++		ugg_fat.root_lba = base_lba + (uint64_t)rsvd + (uint64_t)nfats * (uint64_t)fsz;
++		ugg_fat.root_sectors = root_secs;
++	} else {
++		return false;
++	}
++	ugg_fat.part_lba = base_lba;
++	ugg_fat.part_sectors = span_secs;
++	ugg_fat.sec_per_clus = spc;
++	ugg_fat.clus_bytes = (uint32_t)spc * 512u;
++	ugg_fat.fat_lba = base_lba + (uint64_t)rsvd;
++	ugg_fat.fat_sectors = fsz;
++	ugg_fat.data_lba = base_lba + (uint64_t)data_off;
++	ugg_fat.total_clusters = total_clus;
++	return true;
++}
++
++/* Read bytes from a file/directory stream at byte offset. Caller holds ugg_fat_lock. */
++static int
++ugg_fat_read_stream_locked(uint32_t first_cluster, bool no_fat_chain, bool fixed_root16,
++    uint64_t file_size, uint64_t offset, uint32_t len, uint8_t *dst, uint32_t *out_got)
++{
++	*out_got = 0u;
++	if (len == 0u)
++		return 0;
++	if (!fixed_root16 && file_size != UINT64_MAX) {
++		if (offset >= file_size)
++			return 0;
++		if ((uint64_t)len > file_size - offset)
++			len = (uint32_t)(file_size - offset);
++	}
++	if (fixed_root16) {
++		uint64_t root_bytes = (uint64_t)ugg_fat.root_sectors * 512ull;
++		if (offset >= root_bytes)
++			return 0;
++		if ((uint64_t)len > root_bytes - offset)
++			len = (uint32_t)(root_bytes - offset);
++		uint32_t done = 0;
++		while (done < len) {
++			uint64_t pos = offset + done;
++			uint64_t sec = ugg_fat.root_lba + (pos >> 9);
++			uint32_t soff = (uint32_t)(pos & 511u);
++			uint32_t rem_secs = (uint32_t)(ugg_fat.root_sectors - (pos >> 9));
++			uint32_t want_secs = (len - done + soff + 511u) >> 9;
++			if (want_secs > rem_secs) want_secs = rem_secs;
++			if (want_secs > (UGG_FAT_IOBUF_BYTES >> 9)) want_secs = (UGG_FAT_IOBUF_BYTES >> 9);
++			if (want_secs == 0u) break;
++			int err = ugg_fat_sd_read(sec, want_secs, ugg_fat.iobuf);
++			if (err != 0) return err;
++			uint32_t avail = want_secs * 512u - soff;
++			uint32_t copy = (len - done < avail) ? (len - done) : avail;
++			memcpy(dst + done, ugg_fat.iobuf + soff, copy);
++			done += copy;
++		}
++		*out_got = done;
++		return 0;
++	}
++
++	if (first_cluster < 2u)
++		return 0;
++	uint32_t csz = ugg_fat.clus_bytes;
++	uint32_t skip_clus = (uint32_t)(offset / (uint64_t)csz);
++	uint32_t coff = (uint32_t)(offset % (uint64_t)csz);
++	uint32_t clus = first_cluster;
++	if (no_fat_chain) {
++		if ((uint64_t)clus + (uint64_t)skip_clus >= (uint64_t)ugg_fat.total_clusters + 2ull)
++			return 0;
++		clus += skip_clus;
++	} else {
++		for (uint32_t i = 0; i < skip_clus; i++) {
++			clus = ugg_fat_next_cluster_locked(clus, false);
++			if (clus == 0u) return 0;
++		}
++	}
++
++	uint32_t done = 0;
++	while (done < len && clus >= 2u) {
++		uint32_t sec_in_c = coff >> 9;
++		uint32_t byte_in_s = coff & 511u;
++		uint32_t secs_left = ugg_fat.sec_per_clus - sec_in_c;
++		uint32_t need_secs = (len - done + byte_in_s + 511u) >> 9;
++		uint32_t chunk_secs = (need_secs < secs_left) ? need_secs : secs_left;
++		if (chunk_secs > (UGG_FAT_IOBUF_BYTES >> 9))
++			chunk_secs = (UGG_FAT_IOBUF_BYTES >> 9);
++		uint64_t lba = ugg_fat_clus_to_lba(clus) + (uint64_t)sec_in_c;
++		int err = ugg_fat_sd_read(lba, chunk_secs, ugg_fat.iobuf);
++		if (err != 0) return err;
++		uint32_t avail = chunk_secs * 512u - byte_in_s;
++		uint32_t copy = (len - done < avail) ? (len - done) : avail;
++		memcpy(dst + done, ugg_fat.iobuf + byte_in_s, copy);
++		done += copy;
++		coff += copy;
++		if (coff >= csz) {
++			coff = 0u;
++			clus = ugg_fat_next_cluster_locked(clus, no_fat_chain);
++		}
++	}
++	*out_got = done;
++	return 0;
++}
++
++typedef bool (*ugg_fat_dir_cb_t)(const struct ugg_fat_dirent_info *ent, uint32_t idx, void *ctx);
++
++/* Scan a FAT16/FAT32 or exFAT directory. Caller holds ugg_fat_lock. */
++static int
++ugg_fat_scan_dir_locked(const struct ugg_fat_node *dir, ugg_fat_dir_cb_t cb, void *ctx)
++{
++	bool fixed_root16 = (ugg_fat.kind == UGG_FS_FAT16 && dir->is_root);
++	uint32_t clus = dir->first_cluster;
++	uint64_t dir_off = 0;
++	uint32_t logical_idx = 0;
++	uint32_t raw_slot = 0;
++	uint8_t *secbuf = ugg_fat.scan_sec;
++
++	/* VFAT LFN accumulator (stored in ugg_fat under ugg_fat_lock to keep kernel stack < 256 B) */
++	uint16_t *lfn_chars = ugg_fat.scan_lfn;
++	bool lfn_valid = false;
++	uint8_t lfn_csum = 0;
++	uint8_t lfn_expected = 0;
++
++	/* exFAT entry-set accumulator */
++	bool ex_active = false;
++	bool ex_is_dir = false;
++	bool ex_no_chain = false;
++	uint32_t ex_clus = 0;
++	uint64_t ex_size = 0;
++	long ex_mtime = 1700000000L;
++	uint8_t ex_name_len = 0;
++	uint8_t ex_name_got = 0;
++	uint16_t *ex_name = ugg_fat.scan_exname;
++	uint32_t ex_slot0 = 0;
++
++	for (uint32_t sec_iter = 0; sec_iter < 4096u; sec_iter++) {
++		uint32_t got = 0;
++		int err = ugg_fat_read_stream_locked(clus, dir->no_fat_chain, fixed_root16,
++		    UINT64_MAX, dir_off, 512u, secbuf, &got);
++		if (err != 0) return err;
++		if (got < 32u) break;
++		dir_off += got;
++
++		for (uint32_t off = 0; off + 32u <= got; off += 32u, raw_slot++) {
++			const uint8_t *e = secbuf + off;
++			if (ugg_fat.kind == UGG_FS_EXFAT) {
++				uint8_t etype = e[0];
++				if (etype == 0x00u)
++					return 0; /* end of directory */
++				if (etype == 0x85u) {
++					/* File Directory Entry */
++					ex_active = true;
++					uint16_t attr = ugg_le16(e + 4);
++					ex_is_dir = (attr & 0x10u) != 0u;
++					ex_no_chain = false;
++					ex_clus = 0;
++					ex_size = 0;
++					ex_name_len = 0;
++					ex_name_got = 0;
++					ex_slot0 = raw_slot;
++					ex_mtime = ugg_dos_time_to_unix(ugg_le16(e + 14), ugg_le16(e + 12));
++				} else if (etype == 0xc0u && ex_active) {
++					/* Stream Extension */
++					ex_no_chain = (e[1] & 0x02u) != 0u;
++					ex_name_len = e[3];
++					ex_clus = ugg_le32(e + 20);
++					ex_size = ugg_le64(e + 24);
++				} else if (etype == 0xc1u && ex_active) {
++					/* File Name Entry (15 UTF-16LE chars at e+2) */
++					for (int k = 0; k < 15 && ex_name_got < ex_name_len && ex_name_got < 255; k++) {
++						ex_name[ex_name_got++] = ugg_le16(e + 2 + k * 2);
++					}
++					if (ex_name_got >= ex_name_len && ex_name_len > 0) {
++						struct ugg_fat_dirent_info *di = &ugg_fat.scan_di;
++						bzero(di, sizeof(*di));
++						(void)ugg_utf16_to_utf8(ex_name, ex_name_len, di->name, sizeof(di->name));
++						di->is_dir = ex_is_dir;
++						di->no_fat_chain = ex_no_chain;
++						di->first_cluster = ex_clus;
++						di->size = ex_size;
++						di->mtime = ex_mtime;
++						di->fileid = ((uint64_t)(dir->first_cluster + 1u) << 20) | (uint64_t)(ex_slot0 + 1u);
++						ex_active = false;
++						if (di->name[0] != '\0' && strcmp(di->name, ".") != 0 && strcmp(di->name, "..") != 0) {
++							if (!cb(di, logical_idx++, ctx))
++								return 0;
++						}
++					}
++				} else if ((etype & 0x80u) == 0u || (etype & 0x40u) == 0u) {
++					ex_active = false;
++				}
++				continue;
++			}
++
++			/* FAT16 / FAT32 + VFAT LFN */
++			if (e[0] == 0x00u)
++				return 0;
++			if (e[0] == 0xe5u) {
++				lfn_valid = false;
++				continue;
++			}
++			uint8_t attr = e[11];
++			if (attr == 0x0fu) {
++				uint8_t seq = e[0];
++				uint8_t ord = seq & 0x3fu;
++				if (ord < 1u || ord > 20u) {
++					lfn_valid = false;
++					continue;
++				}
++				if (seq & 0x40u) {
++					bzero(lfn_chars, sizeof(ugg_fat.scan_lfn));
++					lfn_valid = true;
++					lfn_csum = e[13];
++					lfn_expected = ord;
++				} else if (!lfn_valid || e[13] != lfn_csum || ord != lfn_expected) {
++					lfn_valid = false;
++					continue;
++				}
++				lfn_expected = (uint8_t)(ord - 1u);
++				size_t base = (size_t)(ord - 1u) * 13u;
++				static const uint8_t lpos[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
++				for (int k = 0; k < 13 && base + (size_t)k < 259u; k++)
++					lfn_chars[base + (size_t)k] = ugg_le16(e + lpos[k]);
++				continue;
++			}
++			if (attr & 0x08u) {
++				/* Volume label */
++				lfn_valid = false;
++				continue;
++			}
++			struct ugg_fat_dirent_info *di = &ugg_fat.scan_di;
++			bzero(di, sizeof(*di));
++			if (lfn_valid && lfn_expected == 0u && ugg_fat_sfn_checksum(e) == lfn_csum) {
++				(void)ugg_utf16_to_utf8(lfn_chars, 255u, di->name, sizeof(di->name));
++			} else {
++				ugg_fat_format_sfn(e, di->name);
++			}
++			lfn_valid = false;
++			if (di->name[0] == '\0' || strcmp(di->name, ".") == 0 || strcmp(di->name, "..") == 0)
++				continue;
++			uint32_t hi = (ugg_fat.kind == UGG_FS_FAT32) ? (uint32_t)ugg_le16(e + 20) : 0u;
++			uint32_t lo = (uint32_t)ugg_le16(e + 26);
++			di->is_dir = (attr & 0x10u) != 0u;
++			di->no_fat_chain = false;
++			di->first_cluster = (hi << 16) | lo;
++			di->size = di->is_dir ? 0ull : (uint64_t)ugg_le32(e + 28);
++			di->mtime = ugg_dos_time_to_unix(ugg_le16(e + 24), ugg_le16(e + 22));
++			di->fileid = ((uint64_t)(dir->first_cluster + 1u) << 20) | (uint64_t)(raw_slot + 1u);
++			if (!cb(di, logical_idx++, ctx))
++				return 0;
++		}
++	}
++	return 0;
++}
++
++static int (**ugg_fat_vnodeop_p)(void *);
++
++static int
++ugg_fat_get_vnode(mount_t mp, vnode_t dvp, struct componentname *cnp,
++    uint64_t fileid, uint64_t parent_fileid, bool is_dir, bool is_root,
++    bool no_fat_chain, uint32_t first_cluster, uint64_t size, long mtime, vnode_t *vpp)
++{
++	for (;;) {
++		lck_mtx_lock(&ugg_fat_lock);
++		struct ugg_fat_node *found = NULL;
++		struct ugg_fat_node *free_slot = NULL;
++		for (uint32_t i = 0; i < UGG_FAT_MAX_NODES; i++) {
++			if (ugg_fat.nodes[i].used) {
++				if (ugg_fat.nodes[i].fileid == fileid) {
++					found = &ugg_fat.nodes[i];
++					break;
++				}
++			} else if (!free_slot) {
++				free_slot = &ugg_fat.nodes[i];
++			}
++		}
++		if (found != NULL && found->vp != NULLVP) {
++			vnode_t vp = found->vp;
++			uint32_t vid = found->vid;
++			lck_mtx_unlock(&ugg_fat_lock);
++			if (vnode_getwithvid(vp, vid) == 0) {
++				*vpp = vp;
++				return 0;
++			}
++			continue; /* raced with reclaim; retry */
++		}
++		if (found == NULL) {
++			if (free_slot == NULL) {
++				lck_mtx_unlock(&ugg_fat_lock);
++				return ENFILE;
++			}
++			found = free_slot;
++			bzero(found, sizeof(*found));
++			found->used = true;
++			found->fileid = fileid;
++		}
++		found->parent_fileid = parent_fileid;
++		found->is_dir = is_dir;
++		found->is_root = is_root;
++		found->no_fat_chain = no_fat_chain;
++		found->first_cluster = first_cluster;
++		found->size = size;
++		found->mtime = mtime;
++		found->vp = NULLVP;
++		found->vid = 0;
++		lck_mtx_unlock(&ugg_fat_lock);
++
++		struct vnode_fsparam vfsp;
++		bzero(&vfsp, sizeof(vfsp));
++		vfsp.vnfs_mp = mp;
++		vfsp.vnfs_vtype = is_dir ? VDIR : VREG;
++		vfsp.vnfs_str = "uggfat";
++		vfsp.vnfs_dvp = dvp;
++		vfsp.vnfs_fsnode = found;
++		vfsp.vnfs_vops = ugg_fat_vnodeop_p;
++		vfsp.vnfs_markroot = is_root ? 1 : 0;
++		vfsp.vnfs_marksystem = 0;
++		vfsp.vnfs_rdev = 0;
++		vfsp.vnfs_filesize = is_dir ? 0 : (off_t)size;
++		vfsp.vnfs_cnp = cnp;
++		vfsp.vnfs_flags = VNFS_NOCACHE | VNFS_CANTLOCK;
++
++		vnode_t vp = NULLVP;
++		int err = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &vfsp, &vp);
++		if (err != 0) {
++			lck_mtx_lock(&ugg_fat_lock);
++			if (found->vp == NULLVP)
++				found->used = false;
++			lck_mtx_unlock(&ugg_fat_lock);
++			return err;
++		}
++		vnode_addfsref(vp);
++		lck_mtx_lock(&ugg_fat_lock);
++		found->vp = vp;
++		found->vid = vnode_vid(vp);
++		lck_mtx_unlock(&ugg_fat_lock);
++		*vpp = vp;
++		return 0;
++	}
++}
++
++struct ugg_fat_lookup_ctx {
++	const char *want;
++	size_t want_len;
++	bool found;
++	struct ugg_fat_dirent_info res;
++};
++
++static bool
++ugg_fat_lookup_cb(const struct ugg_fat_dirent_info *ent, __unused uint32_t idx, void *arg)
++{
++	struct ugg_fat_lookup_ctx *lc = (struct ugg_fat_lookup_ctx *)arg;
++	if (ugg_fat_name_eq(ent->name, lc->want, lc->want_len)) {
++		lc->res = *ent;
++		lc->found = true;
++		return false;
++	}
++	return true;
++}
++
++static int
++ugg_fat_vnop_lookup(struct vnop_lookup_args *ap)
++{
++	vnode_t dvp = ap->a_dvp;
++	struct componentname *cnp = ap->a_cnp;
++	mount_t mp = vnode_mount(dvp);
++	struct ugg_fat_node *dnode = (struct ugg_fat_node *)vnode_fsnode(dvp);
++	if (!dnode || !dnode->is_dir)
++		return ENOTDIR;
++	if (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME || cnp->cn_nameiop == DELETE)
++		return EROFS;
++
++	if (cnp->cn_namelen == 1 && cnp->cn_nameptr[0] == '.') {
++		int err = vnode_get(dvp);
++		if (err == 0) *ap->a_vpp = dvp;
++		return err;
++	}
++	if (cnp->cn_flags & ISDOTDOT) {
++		if (dnode->is_root) {
++			int err = vnode_get(dvp);
++			if (err == 0) *ap->a_vpp = dvp;
++			return err;
++		}
++		vnode_t pvp = vnode_getparent(dvp);
++		if (pvp != NULLVP) {
++			*ap->a_vpp = pvp;
++			return 0;
++		}
++		return ugg_fat_get_vnode(mp, NULLVP, NULL, 2ull, 2ull, true, true, false,
++		    ugg_fat.root_cluster, 0ull, 1700000000L, ap->a_vpp);
++	}
++
++	if (cnp->cn_namelen <= 0)
++		return ENOENT;
++	struct ugg_fat_lookup_ctx lc;
++	bzero(&lc, sizeof(lc));
++	lc.want = cnp->cn_nameptr;
++	lc.want_len = (size_t)cnp->cn_namelen;
++
++	lck_mtx_lock(&ugg_fat_lock);
++	if (!ugg_fat.mounted || !ugg_sd.present) {
++		lck_mtx_unlock(&ugg_fat_lock);
++		return EIO;
++	}
++	int err = ugg_fat_scan_dir_locked(dnode, ugg_fat_lookup_cb, &lc);
++	lck_mtx_unlock(&ugg_fat_lock);
++	if (err != 0)
++		return err;
++	if (!lc.found)
++		return ENOENT;
++
++	return ugg_fat_get_vnode(mp, dvp, cnp, lc.res.fileid, dnode->fileid,
++	    lc.res.is_dir, false, lc.res.no_fat_chain, lc.res.first_cluster,
++	    lc.res.size, lc.res.mtime, ap->a_vpp);
++}
++
++static int
++ugg_fat_vnop_open(struct vnop_open_args *ap)
++{
++	if (ap->a_mode & FWRITE)
++		return EROFS;
++	return 0;
++}
++
++static int
++ugg_fat_vnop_close(__unused struct vnop_close_args *ap)
++{
++	return 0;
++}
++
++static int
++ugg_fat_vnop_access(struct vnop_access_args *ap)
++{
++	if (ap->a_action & (KAUTH_VNODE_WRITE_DATA | KAUTH_VNODE_APPEND_DATA |
++	    KAUTH_VNODE_DELETE | KAUTH_VNODE_DELETE_CHILD | KAUTH_VNODE_ADD_FILE |
++	    KAUTH_VNODE_ADD_SUBDIRECTORY | KAUTH_VNODE_WRITE_ATTRIBUTES |
++	    KAUTH_VNODE_WRITE_EXTATTRIBUTES | KAUTH_VNODE_WRITE_SECURITY))
++		return EROFS;
++	return 0;
++}
++
++static int
++ugg_fat_vnop_getattr(struct vnop_getattr_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct vnode_attr *vap = ap->a_vap;
++	struct ugg_fat_node *n = (struct ugg_fat_node *)vnode_fsnode(vp);
++	if (!n) return EIO;
++	struct timespec ts = { .tv_sec = n->mtime ? n->mtime : 1700000000L, .tv_nsec = 0 };
++	uint64_t sz = n->is_dir ? 4096ull : n->size;
++	VATTR_RETURN(vap, va_type, n->is_dir ? VDIR : VREG);
++	VATTR_RETURN(vap, va_mode, (mode_t)(n->is_dir ? 0755 : 0644));
++	VATTR_RETURN(vap, va_nlink, n->is_dir ? 2u : 1u);
++	VATTR_RETURN(vap, va_uid, UGG_FAT_UID);
++	VATTR_RETURN(vap, va_gid, UGG_FAT_GID);
++	VATTR_RETURN(vap, va_fsid, (uint32_t)vfs_statfs(vnode_mount(vp))->f_fsid.val[0]);
++	VATTR_RETURN(vap, va_fileid, n->fileid);
++	VATTR_RETURN(vap, va_parentid, n->parent_fileid);
++	VATTR_RETURN(vap, va_data_size, sz);
++	VATTR_RETURN(vap, va_total_size, sz);
++	VATTR_RETURN(vap, va_data_alloc, (sz + 4095ull) & ~4095ull);
++	VATTR_RETURN(vap, va_total_alloc, (sz + 4095ull) & ~4095ull);
++	VATTR_RETURN(vap, va_iosize, 32768u);
++	VATTR_RETURN(vap, va_flags, 0u);
++	VATTR_RETURN(vap, va_gen, 1u);
++	VATTR_RETURN(vap, va_access_time, ts);
++	VATTR_RETURN(vap, va_modify_time, ts);
++	VATTR_RETURN(vap, va_change_time, ts);
++	VATTR_RETURN(vap, va_create_time, ts);
++	return 0;
++}
++
++static int
++ugg_fat_vnop_read(struct vnop_read_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct uio *uio = ap->a_uio;
++	struct ugg_fat_node *n = (struct ugg_fat_node *)vnode_fsnode(vp);
++	if (!n) return EIO;
++	if (n->is_dir) return EISDIR;
++	off_t off = uio_offset(uio);
++	if (off < 0 || (uint64_t)off >= n->size)
++		return 0;
++	user_ssize_t resid = uio_resid(uio);
++	if (resid <= 0)
++		return 0;
++
++	/* Serialize 32 KiB uiomove buffer under ugg_fat_copy_lock (lock order: copy_lock -> fat_lock)
++	 * so multi-sector SD CMD18 bursts stream smoothly with < 128 B kernel stack! */
++	int err = 0;
++	lck_mtx_lock(&ugg_fat_copy_lock);
++	while (resid > 0 && (uint64_t)off < n->size) {
++		uint32_t want = (uint32_t)((resid > (user_ssize_t)UGG_FAT_COPY_BYTES) ? (user_ssize_t)UGG_FAT_COPY_BYTES : resid);
++		uint32_t got = 0;
++		lck_mtx_lock(&ugg_fat_lock);
++		if (!ugg_fat.mounted || !ugg_sd.present || !ugg_fat.copybuf) {
++			lck_mtx_unlock(&ugg_fat_lock);
++			err = EIO;
++			break;
++		}
++		err = ugg_fat_read_stream_locked(n->first_cluster, n->no_fat_chain, false,
++		    n->size, (uint64_t)off, want, ugg_fat.copybuf, &got);
++		uint8_t *cbuf = ugg_fat.copybuf;
++		lck_mtx_unlock(&ugg_fat_lock);
++		if (err != 0 || got == 0u)
++			break;
++		err = uiomove((caddr_t)cbuf, (int)got, uio);
++		if (err != 0)
++			break;
++		off += (off_t)got;
++		resid = uio_resid(uio);
++	}
++	lck_mtx_unlock(&ugg_fat_copy_lock);
++	return err;
++}
++
++static int
++ugg_fat_vnop_pagein(struct vnop_pagein_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	upl_t pl = ap->a_pl;
++	upl_offset_t pl_off = ap->a_pl_offset;
++	off_t f_off = ap->a_f_offset;
++	size_t size = ap->a_size;
++	int flags = ap->a_flags;
++	struct ugg_fat_node *n = (struct ugg_fat_node *)vnode_fsnode(vp);
++	if (!n || n->is_dir || pl == NULL)
++		return EINVAL;
++
++	vm_offset_t vaddr = 0;
++	kern_return_t kr = ubc_upl_map(pl, &vaddr);
++	if (kr != KERN_SUCCESS || vaddr == 0) {
++		if (!(flags & UPL_NOCOMMIT))
++			ubc_upl_abort_range(pl, pl_off, (upl_size_t)size, UPL_ABORT_FREE_ON_EMPTY | UPL_ABORT_ERROR);
++		return EIO;
++	}
++	uint8_t *dst = (uint8_t *)(vaddr + pl_off);
++	uint32_t got = 0;
++	int err = 0;
++	if (f_off >= 0 && (uint64_t)f_off < n->size) {
++		lck_mtx_lock(&ugg_fat_lock);
++		if (!ugg_fat.mounted || !ugg_sd.present)
++			err = EIO;
++		else
++			err = ugg_fat_read_stream_locked(n->first_cluster, n->no_fat_chain, false,
++			    n->size, (uint64_t)f_off, (uint32_t)size, dst, &got);
++		lck_mtx_unlock(&ugg_fat_lock);
++	}
++	if (err == 0 && got < size)
++		bzero(dst + got, size - got);
++	ubc_upl_unmap(pl);
++	if (!(flags & UPL_NOCOMMIT)) {
++		if (err == 0)
++			ubc_upl_commit_range(pl, pl_off, (upl_size_t)size, UPL_COMMIT_FREE_ON_EMPTY);
++		else
++			ubc_upl_abort_range(pl, pl_off, (upl_size_t)size, UPL_ABORT_FREE_ON_EMPTY | UPL_ABORT_ERROR);
++	}
++	return err;
++}
++
++static int
++ugg_fat_emit_dirent(struct uio *uio, bool extended, uint64_t ino, uint8_t dtype,
++    const char *name, uint64_t next_off, bool *full_out)
++{
++	size_t nlen = strlen(name);
++	if (nlen > 255u) nlen = 255u;
++	if (extended) {
++		struct direntry de;
++		bzero(&de, sizeof(de));
++		uint16_t reclen = (uint16_t)((offsetof(struct direntry, d_name) + nlen + 1u + 7u) & ~7u);
++		if (uio_resid(uio) < (user_ssize_t)reclen) {
++			*full_out = true;
++			return 0;
++		}
++		de.d_ino = ino;
++		de.d_seekoff = next_off;
++		de.d_reclen = reclen;
++		de.d_namlen = (uint16_t)nlen;
++		de.d_type = dtype;
++		memcpy(de.d_name, name, nlen);
++		de.d_name[nlen] = '\0';
++		return uiomove((caddr_t)&de, (int)reclen, uio);
++	} else {
++		struct dirent de;
++		bzero(&de, sizeof(de));
++		uint16_t reclen = (uint16_t)((offsetof(struct dirent, d_name) + nlen + 1u + 3u) & ~3u);
++		if (uio_resid(uio) < (user_ssize_t)reclen) {
++			*full_out = true;
++			return 0;
++		}
++		de.d_ino = (ino_t)ino;
++		de.d_reclen = reclen;
++		de.d_type = dtype;
++		de.d_namlen = (uint8_t)nlen;
++		memcpy(de.d_name, name, nlen);
++		de.d_name[nlen] = '\0';
++		return uiomove((caddr_t)&de, (int)reclen, uio);
++	}
++}
++
++struct ugg_fat_rd_ctx {
++	struct uio *uio;
++	bool extended;
++	uint64_t start_idx;
++	uint64_t cur_off;
++	int emitted;
++	int err;
++	bool full;
++};
++
++static bool
++ugg_fat_rd_cb(const struct ugg_fat_dirent_info *ent, uint32_t idx, void *arg)
++{
++	struct ugg_fat_rd_ctx *rc = (struct ugg_fat_rd_ctx *)arg;
++	uint64_t entry_off = (uint64_t)idx + 2ull;
++	if (entry_off < rc->start_idx)
++		return true;
++	int err = ugg_fat_emit_dirent(rc->uio, rc->extended, ent->fileid,
++	    ent->is_dir ? DT_DIR : DT_REG, ent->name, entry_off + 1ull, &rc->full);
++	if (err != 0) {
++		rc->err = err;
++		return false;
++	}
++	if (rc->full)
++		return false;
++	rc->emitted++;
++	rc->cur_off = entry_off + 1ull;
++	return true;
++}
++
++static int
++ugg_fat_vnop_readdir(struct vnop_readdir_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct uio *uio = ap->a_uio;
++	struct ugg_fat_node *dnode = (struct ugg_fat_node *)vnode_fsnode(vp);
++	if (!dnode || !dnode->is_dir)
++		return ENOTDIR;
++	bool extended = (ap->a_flags & VNODE_READDIR_EXTENDED) != 0;
++	off_t off = uio_offset(uio);
++	if (off < 0) return EINVAL;
++
++	struct ugg_fat_rd_ctx rc;
++	bzero(&rc, sizeof(rc));
++	rc.uio = uio;
++	rc.extended = extended;
++	rc.start_idx = (uint64_t)off;
++	rc.cur_off = (uint64_t)off;
++
++	if (rc.cur_off == 0ull) {
++		rc.err = ugg_fat_emit_dirent(uio, extended, dnode->fileid, DT_DIR, ".", 1ull, &rc.full);
++		if (rc.err == 0 && !rc.full) { rc.emitted++; rc.cur_off = 1ull; }
++	}
++	if (rc.err == 0 && !rc.full && rc.cur_off == 1ull) {
++		rc.err = ugg_fat_emit_dirent(uio, extended, dnode->parent_fileid, DT_DIR, "..", 2ull, &rc.full);
++		if (rc.err == 0 && !rc.full) { rc.emitted++; rc.cur_off = 2ull; }
++	}
++	if (rc.err == 0 && !rc.full) {
++		lck_mtx_lock(&ugg_fat_lock);
++		if (!ugg_fat.mounted || !ugg_sd.present) {
++			rc.err = EIO;
++		} else {
++			int serr = ugg_fat_scan_dir_locked(dnode, ugg_fat_rd_cb, &rc);
++			if (rc.err == 0) rc.err = serr;
++		}
++		lck_mtx_unlock(&ugg_fat_lock);
++	}
++	uio_setoffset(uio, (off_t)rc.cur_off);
++	if (ap->a_numdirent) *ap->a_numdirent = rc.emitted;
++	if (ap->a_eofflag) *ap->a_eofflag = (!rc.full && rc.err == 0) ? 1 : 0;
++	return rc.err;
++}
++
++static int
++ugg_fat_vnop_inactive(struct vnop_inactive_args *ap)
++{
++	vnode_recycle(ap->a_vp);
++	return 0;
++}
++
++static int
++ugg_fat_vnop_reclaim(struct vnop_reclaim_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct ugg_fat_node *n = (struct ugg_fat_node *)vnode_fsnode(vp);
++	lck_mtx_lock(&ugg_fat_lock);
++	if (n && n->vp == vp) {
++		n->vp = NULLVP;
++		n->vid = 0;
++		n->used = false;
++	}
++	lck_mtx_unlock(&ugg_fat_lock);
++	vnode_clearfsnode(vp);
++	vnode_removefsref(vp);
++	return 0;
++}
++
++static int
++ugg_fat_vnop_pathconf(struct vnop_pathconf_args *ap)
++{
++	switch (ap->a_name) {
++	case _PC_NAME_MAX:       *ap->a_retval = 255; return 0;
++	case _PC_PATH_MAX:       *ap->a_retval = 1024; return 0;
++	case _PC_LINK_MAX:       *ap->a_retval = 1; return 0;
++	case _PC_CASE_SENSITIVE: *ap->a_retval = 0; return 0;
++	case _PC_CASE_PRESERVING:*ap->a_retval = 1; return 0;
++	case _PC_FILESIZEBITS:   *ap->a_retval = 64; return 0;
++	default:                 return EINVAL;
++	}
++}
++
++static int
++ugg_fat_vnop_ioctl(struct vnop_ioctl_args *ap)
++{
++	if ((u_long)ap->a_command == _IOR('J', 72, uint32_t)) {
++		*(uint32_t *)ap->a_data = 0u;
++		return 0;
++	}
++	if ((u_long)ap->a_command == _IOR('J', 74, uint64_t)) {
++		*(uint64_t *)ap->a_data = 0ull;
++		return 0;
++	}
++	return ENOTTY;
++}
++
++static int
++ugg_fat_vnop_nop(__unused void *ap)
++{
++	return 0;
++}
++
++static struct vnodeopv_entry_desc ugg_fat_vnodeop_entries[] = {
++	{ .opve_op = &vnop_default_desc,  .opve_impl = (VOPFUNC)vn_default_error },
++	{ .opve_op = &vnop_lookup_desc,   .opve_impl = (VOPFUNC)ugg_fat_vnop_lookup },
++	{ .opve_op = &vnop_open_desc,     .opve_impl = (VOPFUNC)ugg_fat_vnop_open },
++	{ .opve_op = &vnop_close_desc,    .opve_impl = (VOPFUNC)ugg_fat_vnop_close },
++	{ .opve_op = &vnop_access_desc,   .opve_impl = (VOPFUNC)ugg_fat_vnop_access },
++	{ .opve_op = &vnop_getattr_desc,  .opve_impl = (VOPFUNC)ugg_fat_vnop_getattr },
++	{ .opve_op = &vnop_read_desc,     .opve_impl = (VOPFUNC)ugg_fat_vnop_read },
++	{ .opve_op = &vnop_pagein_desc,   .opve_impl = (VOPFUNC)ugg_fat_vnop_pagein },
++	{ .opve_op = &vnop_mmap_desc,     .opve_impl = (VOPFUNC)ugg_fat_vnop_nop },
++	{ .opve_op = &vnop_mnomap_desc,   .opve_impl = (VOPFUNC)ugg_fat_vnop_nop },
++	{ .opve_op = &vnop_fsync_desc,    .opve_impl = (VOPFUNC)ugg_fat_vnop_nop },
++	{ .opve_op = &vnop_advlock_desc,  .opve_impl = (VOPFUNC)ugg_fat_vnop_nop },
++	{ .opve_op = &vnop_readdir_desc,  .opve_impl = (VOPFUNC)ugg_fat_vnop_readdir },
++	{ .opve_op = &vnop_inactive_desc, .opve_impl = (VOPFUNC)ugg_fat_vnop_inactive },
++	{ .opve_op = &vnop_reclaim_desc,  .opve_impl = (VOPFUNC)ugg_fat_vnop_reclaim },
++	{ .opve_op = &vnop_pathconf_desc, .opve_impl = (VOPFUNC)ugg_fat_vnop_pathconf },
++	{ .opve_op = &vnop_ioctl_desc,    .opve_impl = (VOPFUNC)ugg_fat_vnop_ioctl },
++	{ .opve_op = NULL,                .opve_impl = (VOPFUNC)NULL }
++};
++
++static struct vnodeopv_desc ugg_fat_vnodeop_opv_desc = {
++	&ugg_fat_vnodeop_p, ugg_fat_vnodeop_entries
++};
++
++static int
++ugg_fat_vfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unused vfs_context_t ctx)
++{
++	lck_mtx_lock(&ugg_fat_lock);
++	if (ugg_fat.mounted) {
++		lck_mtx_unlock(&ugg_fat_lock);
++		return EBUSY;
++	}
++	if (!ugg_sd.present || ugg_sd.total_blocks == 0) {
++		lck_mtx_unlock(&ugg_fat_lock);
++		return ENXIO;
++	}
++	vm_offset_t buf = 0;
++	if (kmem_alloc(kernel_map, &buf, UGG_FAT_ALLOC_BYTES, KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		lck_mtx_unlock(&ugg_fat_lock);
++		return ENOMEM;
++	}
++	bzero(&ugg_fat, sizeof(ugg_fat));
++	ugg_fat.iobuf = (uint8_t *)buf;
++	ugg_fat.copybuf = (uint8_t *)(buf + UGG_FAT_IOBUF_BYTES);
++	ugg_fat.fat_cache_lba = UINT64_MAX;
++
++	bool ok = false;
++	if (ugg_sd.part1_blocks > 0)
++		ok = ugg_fat_probe_vbr_locked(ugg_sd.part1_start, ugg_sd.part1_blocks);
++	if (!ok)
++		ok = ugg_fat_probe_vbr_locked(0ull, ugg_sd.total_blocks);
++	if (!ok) {
++		kmem_free(kernel_map, buf, UGG_FAT_ALLOC_BYTES);
++		bzero(&ugg_fat, sizeof(ugg_fat));
++		lck_mtx_unlock(&ugg_fat_lock);
++		printf("UGG FAT: no valid FAT16/FAT32/exFAT VBR on microSD\n");
++		return EINVAL;
++	}
++	ugg_fat.mounted = true;
++	ugg_fat.mp = mp;
++	lck_mtx_unlock(&ugg_fat_lock);
++
++	vfs_setfsprivate(mp, &ugg_fat);
++	vfs_setflags(mp, MNT_RDONLY | MNT_LOCAL | MNT_NOEXEC | MNT_NOSUID);
++	struct vfsstatfs *sfs = vfs_statfs(mp);
++	sfs->f_bsize = ugg_fat.clus_bytes;
++	sfs->f_iosize = 32768u;
++	sfs->f_blocks = ugg_fat.total_clusters;
++	sfs->f_bfree = 0;
++	sfs->f_bavail = 0;
++	sfs->f_bused = ugg_fat.total_clusters;
++	sfs->f_files = 100000;
++	sfs->f_ffree = 0;
++	strlcpy(sfs->f_mntfromname, ugg_sd.part1_blocks ? "/dev/ugg_sd0s1" : "/dev/ugg_sd0",
++	    sizeof(sfs->f_mntfromname));
++	printf("UGG FAT: mounted %s microSD (%u clusters x %u B, LBA %llu)\n",
++	    (ugg_fat.kind == UGG_FS_EXFAT) ? "exFAT" : (ugg_fat.kind == UGG_FS_FAT32 ? "FAT32" : "FAT16"),
++	    ugg_fat.total_clusters, ugg_fat.clus_bytes, (unsigned long long)ugg_fat.part_lba);
++	return 0;
++}
++
++static int ugg_fat_vfs_start(__unused mount_t mp, __unused int flags, __unused vfs_context_t ctx) { return 0; }
++static int ugg_fat_vfs_sync(__unused mount_t mp, __unused int waitfor, __unused vfs_context_t ctx) { return 0; }
++
++static int
++ugg_fat_vfs_unmount(mount_t mp, int mntflags, __unused vfs_context_t ctx)
++{
++	int flags = (mntflags & MNT_FORCE) ? FORCECLOSE : 0;
++	int err = vflush(mp, NULLVP, flags);
++	if (err != 0)
++		return err;
++	lck_mtx_lock(&ugg_fat_copy_lock);
++	lck_mtx_lock(&ugg_fat_lock);
++	vm_offset_t buf = (vm_offset_t)ugg_fat.iobuf;
++	bzero(&ugg_fat, sizeof(ugg_fat));
++	lck_mtx_unlock(&ugg_fat_lock);
++	lck_mtx_unlock(&ugg_fat_copy_lock);
++	if (buf != 0)
++		kmem_free(kernel_map, buf, UGG_FAT_ALLOC_BYTES);
++	vfs_setfsprivate(mp, NULL);
++	printf("UGG FAT: unmounted microSD\n");
++	return 0;
++}
++
++static int
++ugg_fat_vfs_root(mount_t mp, vnode_t *vpp, __unused vfs_context_t ctx)
++{
++	return ugg_fat_get_vnode(mp, NULLVP, NULL, 2ull, 2ull, true, true, false,
++	    ugg_fat.root_cluster, 0ull, 1700000000L, vpp);
++}
++
++static int
++ugg_fat_vfs_getattr(mount_t mp, struct vfs_attr *vfa, __unused vfs_context_t ctx)
++{
++	struct vfsstatfs *sfs = vfs_statfs(mp);
++	VFSATTR_RETURN(vfa, f_bsize, ugg_fat.clus_bytes ? ugg_fat.clus_bytes : 4096u);
++	VFSATTR_RETURN(vfa, f_iosize, 32768u);
++	VFSATTR_RETURN(vfa, f_blocks, (uint64_t)ugg_fat.total_clusters);
++	VFSATTR_RETURN(vfa, f_bfree, 0ull);
++	VFSATTR_RETURN(vfa, f_bavail, 0ull);
++	VFSATTR_RETURN(vfa, f_bused, (uint64_t)ugg_fat.total_clusters);
++	VFSATTR_RETURN(vfa, f_files, 100000ull);
++	VFSATTR_RETURN(vfa, f_ffree, 0ull);
++	VFSATTR_RETURN(vfa, f_fsid, sfs->f_fsid);
++	if (VFSATTR_IS_ACTIVE(vfa, f_vol_name)) {
++		strlcpy(vfa->f_vol_name, "SDCard", MAXPATHLEN);
++		VFSATTR_SET_SUPPORTED(vfa, f_vol_name);
++	}
++	return 0;
++}
++
++static struct vfsops ugg_fat_vfsops = {
++	.vfs_mount   = ugg_fat_vfs_mount,
++	.vfs_start   = ugg_fat_vfs_start,
++	.vfs_unmount = ugg_fat_vfs_unmount,
++	.vfs_root    = ugg_fat_vfs_root,
++	.vfs_getattr = ugg_fat_vfs_getattr,
++	.vfs_sync    = ugg_fat_vfs_sync,
++};
++
++static void
++ugg_fat_vfs_register(void)
++{
++	if (ugg_fat_registered) return;
++	struct vnodeopv_desc *op_descs[] = { &ugg_fat_vnodeop_opv_desc };
++	struct vfs_fsentry vfe = {
++		.vfe_vfsops   = &ugg_fat_vfsops,
++		.vfe_vopcnt   = 1,
++		.vfe_opvdescs = op_descs,
++		.vfe_fsname   = "uggfat",
++		.vfe_flags    = VFS_TBLNOTYPENUM | VFS_TBLLOCALVOL | VFS_TBLREADDIR_EXTENDED |
++		                VFS_TBL64BITREADY | VFS_TBLTHREADSAFE,
++	};
++	int ret = vfs_fsadd(&vfe, &ugg_fat_vfs_handle);
++	if (ret == 0) {
++		ugg_fat_registered = true;
++		printf("UGG FAT: built-in FAT16/FAT32/exFAT VFS (uggfat) registered\n");
++	} else {
++		printf("UGG FAT: vfs_fsadd failed (%d)\n", ret);
++	}
++}
+ static void
+ ugg_sd_thread(__unused void *param, __unused wait_result_t wr)
+ {
+ 	int en = 1;
+ 	(void)PE_parse_boot_argn("uggsd", &en, sizeof(en));
+ 	if (en == 0) {
+ 		printf("UGG SD: disabled via uggsd=0\n");
+ 		return;
+ 	}
+-	/* Let boot finish early eMMC/touch bring-up first. */
+-	delay_for_interval(1500, NSEC_PER_MSEC);
++	/* Register uggfat VFS early, then wait 6 s so WCNSS finishes Stage-2 RPM open first. */
++	ugg_fat_vfs_register();
++	delay_for_interval(6000, NSEC_PER_MSEC);
