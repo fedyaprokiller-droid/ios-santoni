@@ -43,7 +43,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
  	delay_for_interval(15, NSEC_PER_MSEC);
  
  	if (!ugg_sd_gcc_enable_and_rate(&santoni_gcc_rates[SANTONI_GCC_RATE_400K])) {
-@@ -7406,17 +7420,1215 @@
+@@ -7406,17 +7420,1217 @@
  SYSCTL_PROC(_kern_ugg, OID_AUTO, sd_rescan, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
      NULL, 0, ugg_sd_rescan_sysctl, "I", "Trigger UGG microSD card rescan");
  
@@ -669,7 +669,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +		vfsp.vnfs_rdev = 0;
 +		vfsp.vnfs_filesize = is_dir ? 0 : (off_t)size;
 +		vfsp.vnfs_cnp = cnp;
-+		vfsp.vnfs_flags = VNFS_NOCACHE | VNFS_CANTLOCK;
++		vfsp.vnfs_flags = VNFS_NOCACHE;
 +
 +		vnode_t vp = NULLVP;
 +		int err = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &vfsp, &vp);
@@ -1082,25 +1082,27 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +	return 0;
 +}
 +
++typedef int (*ugg_vopfunc_t)(void *);
++
 +static struct vnodeopv_entry_desc ugg_fat_vnodeop_entries[] = {
-+	{ .opve_op = &vnop_default_desc,  .opve_impl = (VOPFUNC)vn_default_error },
-+	{ .opve_op = &vnop_lookup_desc,   .opve_impl = (VOPFUNC)ugg_fat_vnop_lookup },
-+	{ .opve_op = &vnop_open_desc,     .opve_impl = (VOPFUNC)ugg_fat_vnop_open },
-+	{ .opve_op = &vnop_close_desc,    .opve_impl = (VOPFUNC)ugg_fat_vnop_close },
-+	{ .opve_op = &vnop_access_desc,   .opve_impl = (VOPFUNC)ugg_fat_vnop_access },
-+	{ .opve_op = &vnop_getattr_desc,  .opve_impl = (VOPFUNC)ugg_fat_vnop_getattr },
-+	{ .opve_op = &vnop_read_desc,     .opve_impl = (VOPFUNC)ugg_fat_vnop_read },
-+	{ .opve_op = &vnop_pagein_desc,   .opve_impl = (VOPFUNC)ugg_fat_vnop_pagein },
-+	{ .opve_op = &vnop_mmap_desc,     .opve_impl = (VOPFUNC)ugg_fat_vnop_nop },
-+	{ .opve_op = &vnop_mnomap_desc,   .opve_impl = (VOPFUNC)ugg_fat_vnop_nop },
-+	{ .opve_op = &vnop_fsync_desc,    .opve_impl = (VOPFUNC)ugg_fat_vnop_nop },
-+	{ .opve_op = &vnop_advlock_desc,  .opve_impl = (VOPFUNC)ugg_fat_vnop_nop },
-+	{ .opve_op = &vnop_readdir_desc,  .opve_impl = (VOPFUNC)ugg_fat_vnop_readdir },
-+	{ .opve_op = &vnop_inactive_desc, .opve_impl = (VOPFUNC)ugg_fat_vnop_inactive },
-+	{ .opve_op = &vnop_reclaim_desc,  .opve_impl = (VOPFUNC)ugg_fat_vnop_reclaim },
-+	{ .opve_op = &vnop_pathconf_desc, .opve_impl = (VOPFUNC)ugg_fat_vnop_pathconf },
-+	{ .opve_op = &vnop_ioctl_desc,    .opve_impl = (VOPFUNC)ugg_fat_vnop_ioctl },
-+	{ .opve_op = NULL,                .opve_impl = (VOPFUNC)NULL }
++	{ .opve_op = &vnop_default_desc,  .opve_impl = (ugg_vopfunc_t)vn_default_error },
++	{ .opve_op = &vnop_lookup_desc,   .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_lookup },
++	{ .opve_op = &vnop_open_desc,     .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_open },
++	{ .opve_op = &vnop_close_desc,    .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_close },
++	{ .opve_op = &vnop_access_desc,   .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_access },
++	{ .opve_op = &vnop_getattr_desc,  .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_getattr },
++	{ .opve_op = &vnop_read_desc,     .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_read },
++	{ .opve_op = &vnop_pagein_desc,   .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_pagein },
++	{ .opve_op = &vnop_mmap_desc,     .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_nop },
++	{ .opve_op = &vnop_mnomap_desc,   .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_nop },
++	{ .opve_op = &vnop_fsync_desc,    .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_nop },
++	{ .opve_op = &vnop_advlock_desc,  .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_nop },
++	{ .opve_op = &vnop_readdir_desc,  .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_readdir },
++	{ .opve_op = &vnop_inactive_desc, .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_inactive },
++	{ .opve_op = &vnop_reclaim_desc,  .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_reclaim },
++	{ .opve_op = &vnop_pathconf_desc, .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_pathconf },
++	{ .opve_op = &vnop_ioctl_desc,    .opve_impl = (ugg_vopfunc_t)ugg_fat_vnop_ioctl },
++	{ .opve_op = NULL,                .opve_impl = (ugg_vopfunc_t)NULL }
 +};
 +
 +static struct vnodeopv_desc ugg_fat_vnodeop_opv_desc = {
