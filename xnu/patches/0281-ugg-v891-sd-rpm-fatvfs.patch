@@ -30,7 +30,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
  volatile uint32_t gUggTouchActivityGen;
  extern volatile uint32_t gUggDisplayOff;
  static uint32_t santoni_i2c_half_us = 3u;
-@@ -7041,6 +7054,7 @@ ugg_sd_probe_card_locked(void)
+@@ -7041,8 +7054,9 @@ ugg_sd_probe_card_locked(void)
  	if (!ugg_sd.mapped) return false;
  
 -	/* Vote PM8937 L11 (2.95 V VDD) + L12 (2.95 V VDD-IO) on demand via RPM SMD. */
@@ -41,7 +41,9 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +	bool l11 = ugg_qcom_rpm_vote(0x616f646cu, 11u, 2950000u, true, 800u, "sd_L11_vdd");
 +	bool l12 = ugg_qcom_rpm_vote(0x616f646cu, 12u, 2950000u, true,  22u, "sd_L12_io");
  	delay_for_interval(15, NSEC_PER_MSEC);
-@@ -7406,14 +7420,1210 @@
+ 
+ 	if (!ugg_sd_gcc_enable_and_rate(&santoni_gcc_rates[SANTONI_GCC_RATE_400K])) {
+@@ -7406,17 +7420,1215 @@
  SYSCTL_PROC(_kern_ugg, OID_AUTO, sd_rescan, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
      NULL, 0, ugg_sd_rescan_sysctl, "I", "Trigger UGG microSD card rescan");
  
@@ -1062,11 +1064,13 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +ugg_fat_vnop_ioctl(struct vnop_ioctl_args *ap)
 +{
 +	if ((u_long)ap->a_command == _IOR('J', 72, uint32_t)) {
-+		*(uint32_t *)ap->a_data = 0u;
++		uint32_t z32 = 0u;
++		memcpy(ap->a_data, &z32, sizeof(z32));
 +		return 0;
 +	}
 +	if ((u_long)ap->a_command == _IOR('J', 74, uint64_t)) {
-+		*(uint64_t *)ap->a_data = 0ull;
++		uint64_t z64 = 0ull;
++		memcpy(ap->a_data, &z64, sizeof(z64));
 +		return 0;
 +	}
 +	return ENOTTY;
@@ -1254,3 +1258,6 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +	/* Register uggfat VFS early, then wait 6 s so WCNSS finishes Stage-2 RPM open first. */
 +	ugg_fat_vfs_register();
 +	delay_for_interval(6000, NSEC_PER_MSEC);
+ 
+ 	lck_mtx_lock(&ugg_sd_lock);
+ 	ugg_sd.regs = ml_io_map(UGG_SDCC2_PHYS, UGG_SDCC2_SIZE);
