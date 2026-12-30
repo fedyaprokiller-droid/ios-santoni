@@ -1,0 +1,1328 @@
+Subject: [PATCH 0280] ugg/v89: 4096 GPU BOs + PC_RESTART_INDEX (games), 200us GPU wait, 190Hz hardware-latched touch turbo, 50ms DVFS + 76C thermal tuning, brighter backlight + true LCD sleep/wake, SDCC2 microSD driver
+
+Ultra-deep v88.2 forensic fixes + Wave 2 hardware features for UGG (MSM8940 / Adreno 505):
+  1. bsd/dev/santoni_gpu_raster_rules.h: allow 16-bit/32-bit PC_RESTART_INDEX (0xe38c)
+     for Unity/Metal/GLES indexed draws (fixes Subway Surfers first-draw rejection).
+  2. bsd/dev/santoni_gpu_graphics.{h,c}, santoni_gpu_raster.{h,c}, SantoniGraphics.cpp:
+     - Raise live BO slots 1024 -> 4096 (HT 16384, >>18 hash) eliminating BO_NEW OOM cause=2.
+     - Keep per-submit & raster range arrays compact (512) and avoid zeroing tail arrays in
+       sgpu_raster_init() (cuts per-submit prep overhead).
+     - Replace 1 ms IOSleep GPU wait oversleep with 10 us spin (<=1.2 ms) + 200 us high-res
+       delay_for_interval() timer.
+  3. iokit/Kernel/arm/SweetCPU.cpp: fix TSENS mode=3 2-point slope calibration, raise
+     thermal throttle thresholds to realistic MSM8940 die/batt temps (76/83/90C die,
+     41.5/43.5/45.5C batt), shorten DVFS poll 250ms -> 50ms (5x faster touch boost),
+     extend boost hold to 3.0s, and drop to cool idle when gUggDisplayOff != 0.
+  4. iokit/Kernel/arm/SweetFramebuffer.cpp: brighter boot Apple logo (init=220), smooth
+     perceptual backlight curve with visible min_hw=28 floor, and real LCD screen-off
+     sleep/wake (DCS 0x51 0x00 + DCS 0x28 on off, DCS 0x29 + 16ms + restore on wake,
+     exporting gUggDisplayOff).
+  5. bsd/dev/santoni_sdhci.c + SweetHID.cpp:
+     - Touch Turbo: ~140 kHz I2C (ugg_touch_i2c_us=3), 2-stage FT5435 read (3B header ->
+       only active point slots, 12-27x less CPU spin), MSM8940 TLMM hardware falling-edge
+       latching on GPIO 65 (GIC IRQ disabled), 5 ms (~190 Hz) active / 10 ms idle check,
+       clean 0x0f/0xff reset handling, display-off sleep, and true 122 mm SurfaceHeight.
+     - Wave 2 microSD Card Slot: async non-fatal polled SDHCI MSM v4 driver for SDCC2
+       (0x07864000, GCC 0x01843000, PM8937 L11/L12 2.95V, CD GPIO 67) exposing
+       /dev/ugg_sd0[s1] + kern.ugg.{sd_present,sd_mb,sd_rescan} (opt-out uggsd=0).
+
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+index 4a4763a..ec22499 100644
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -38,7 +38,7 @@ bool CLIENT_FN sgpu_graphics_add_client(struct sgpu_graphics *c, uint64_t owner)
+     return false;
+ }
+ static inline uint32_t sgpu_graphics_ht_hash(uint32_t handle)
+-{return (handle*2654435761u)>>20;}
++{return (handle*2654435761u)>>18;}
+ static void CLIENT_FN sgpu_graphics_ht_insert(struct sgpu_graphics *c, uint32_t handle, unsigned slot)
+ {
+     uint32_t idx=sgpu_graphics_ht_hash(handle)&SGPU_GRAPHICS_HT_MASK;
+@@ -469,7 +469,7 @@ uint32_t CLIENT_FN sgpu_graphics_submit(struct sgpu_graphics *c, uint64_t owner,
+     const struct sgpu_graphics_ib *ibs, uint32_t ni, const uint32_t *handles, uint32_t nb)
+ {
+     if (!sgpu_graphics_admitted(c,owner) || c->active || !ibs || !handles || !ni ||
+-        ni>SGPU_GRAPHICS_IBS || !nb || nb>SGPU_GRAPHICS_BOS-SGPU_GRAPHICS_IBS || c->submitted==UINT32_MAX) return 0;
++        ni>SGPU_GRAPHICS_IBS || !nb || nb>SGPU_GRAPHICS_SUBMIT_BOS || c->submitted==UINT32_MAX) return 0;
+     if (!c->ops.ready(c->ops.ctx)) {sgpu_graphics_fail(c,SG_GRAPHICS_OFF);return 0;}
+     struct sgpu_graphics_ib *input=c->submit_input;
+     uint32_t *ids=c->submit_ids;
+@@ -591,10 +591,9 @@ bool CLIENT_FN sgpu_graphics_wait(struct sgpu_graphics *c, uint64_t owner, uint3
+             c->completed=sequence;c->active=0;
+             return sgpu_graphics_drop_snapshots(c);
+         }
+-        /* gfx_wait uses IODelay below 1ms. Keep sub-500us UI batches tight,
+-         * then yield to the scheduler instead of pinning a core for 4.5ms.
+-         * The absolute timeout and fence checks stay in force. */
+-        c->ops.wait_us(c->ops.ctx,now-start<500u?10u:1000u);
++        /* Keep <=1.2 ms UI/game batches tight via 10 us spin, then yield
++         * in 200 us high-res Mach timer slices (eliminates 1 ms IOSleep oversleep). */
++        c->ops.wait_us(c->ops.ctx,now-start<1200u?10u:200u);
+     }
+     return sgpu_graphics_fail(c,SG_GRAPHICS_TIMEOUT);
+ }
+diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
+index 95b601d..09bb053 100644
+--- a/bsd/dev/santoni_gpu_graphics.h
++++ b/bsd/dev/santoni_gpu_graphics.h
+@@ -5,7 +5,8 @@
+ 
+ /* Engineering limits within the existing programmed Santoni eight-MiB window.
+  * These are not A530 limits or hardware throughput measurements. */
+-#define SGPU_GRAPHICS_BOS 1024u
++#define SGPU_GRAPHICS_BOS 4096u
++#define SGPU_GRAPHICS_SUBMIT_BOS 512u
+ #define SGPU_GRAPHICS_IBS 160u
+ /* Private snapshots never compete for userspace handles. No change to
+  * userspace submission limits, total page budget or the GPU VA window. */
+@@ -14,7 +15,7 @@ enum sgpu_alloc_reason {
+     SG_ALLOC_OK, SG_ALLOC_REQUEST, SG_ALLOC_SLOT, SG_ALLOC_VA,
+     SG_ALLOC_PAGES, SG_ALLOC_POOL, SG_ALLOC_BACKING, SG_ALLOC_COUNT
+ };
+-#define SGPU_GRAPHICS_HT_SIZE 4096u
++#define SGPU_GRAPHICS_HT_SIZE 16384u
+ #define SGPU_GRAPHICS_HT_MASK (SGPU_GRAPHICS_HT_SIZE-1u)
+ #define SGPU_GRAPHICS_IB_BYTES (16u*SGPU_PAGE)
+ #define SGPU_GRAPHICS_PAGES SGPU_RENDER_LIVE_PAGES
+@@ -125,16 +126,16 @@ struct sgpu_graphics {
+     uint32_t snapshots[SGPU_GRAPHICS_IBS], snapshot_count;
+     uint32_t snap_pool[SGPU_GRAPHICS_IBS];
+     uint16_t bo_ht[SGPU_GRAPHICS_HT_SIZE];
+-    uint16_t submit_slots[SGPU_GRAPHICS_BOS];
++    uint16_t submit_slots[SGPU_GRAPHICS_SUBMIT_BOS];
+     uint32_t submit_nb, submit_gen;
+-    uint32_t submit_ids[SGPU_GRAPHICS_BOS];
+-    struct sgpu_graphics_range submit_ranges[SGPU_GRAPHICS_BOS];
++    uint32_t submit_ids[SGPU_GRAPHICS_SUBMIT_BOS];
++    struct sgpu_graphics_range submit_ranges[SGPU_GRAPHICS_SUBMIT_BOS];
+     struct sgpu_graphics_snapshot submit_snapshots[SGPU_GRAPHICS_IBS];
+     struct sgpu_graphics_ib submit_input[SGPU_GRAPHICS_IBS];
+     struct sgpu_graphics_command submit_commands[SGPU_GRAPHICS_IBS];
+     uint32_t submit_snap_sources[SGPU_GRAPHICS_IBS];
+     uint32_t submit_cmd_snap[SGPU_GRAPHICS_IBS];
+-    uint8_t submit_skip_clean[SGPU_GRAPHICS_BOS];
++    uint8_t submit_skip_clean[SGPU_GRAPHICS_SUBMIT_BOS];
+     bool use_write_mask;
+     bool lazy_inv;
+     bool initialized, closed, quarantined;
+diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+index 376d224..4582058 100644
+--- a/bsd/dev/santoni_gpu_raster.c
++++ b/bsd/dev/santoni_gpu_raster.c
+@@ -717,8 +717,8 @@ void SGPU_RASTER_FN sgpu_raster_policy(struct sgpu_raster_context *c,struct sgpu
+ }
+ bool SGPU_RASTER_FN sgpu_raster_init(struct sgpu_raster_context *c,const struct sgpu_graphics_range *ranges,uint32_t count)
+ {
+-    if(!c || !ranges || !count || count>SGPU_GRAPHICS_BOS)return false;
+-    memset(c,0,sizeof(*c));c->ranges=ranges;c->range_count=count;
++    if(!c || !ranges || !count || count>SGPU_GRAPHICS_SUBMIT_BOS)return false;
++    memset(c,0,offsetof(struct sgpu_raster_context,readable));c->ranges=ranges;c->range_count=count;
+     for(uint32_t i=0;i<count;i++) {
+         if(!ranges[i].handle || !ranges[i].gpu_va || (ranges[i].gpu_va&4095u) || !ranges[i].bytes ||
+             (uint64_t)ranges[i].gpu_va+ranges[i].bytes>UINT64_C(0x100000000) ||
+diff --git a/bsd/dev/santoni_gpu_raster.h b/bsd/dev/santoni_gpu_raster.h
+index 1e991be..b916af5 100644
+--- a/bsd/dev/santoni_gpu_raster.h
++++ b/bsd/dev/santoni_gpu_raster.h
+@@ -15,8 +15,6 @@ enum sgpu_raster_error { RASTER_OK,RASTER_INPUT,RASTER_REGISTER,RASTER_SHADER,RA
+     RASTER_TARGET,RASTER_VERTEX,RASTER_CONSTANT,RASTER_DESCRIPTOR,RASTER_CONFIG,RASTER_CONTROL };
+ struct sgpu_raster_context {
+     const struct sgpu_graphics_range *ranges;uint32_t range_count;
+-    struct sgpu_descriptor_range readable[SGPU_GRAPHICS_BOS];
+-    struct sgpu_graphics_range sorted_ranges[SGPU_GRAPHICS_BOS];
+     uint32_t registers[RASTER_MAX_REGS];bool seen[RASTER_MAX_REGS];
+     struct sgpu_raster_stage stage[3];
+     uint64_t vs_inputs[4];
+@@ -28,6 +26,9 @@ struct sgpu_raster_context {
+     struct { uint32_t gpu_va,available_bytes; struct sgpu_ir3_result result; } shader_cache[64];
+     uint32_t written_handles[32],written_count;
+     bool written_overflow;
++    /* Kept at tail so sgpu_raster_init only zeroes the fixed header above. */
++    struct sgpu_descriptor_range readable[SGPU_GRAPHICS_SUBMIT_BOS];
++    struct sgpu_graphics_range sorted_ranges[SGPU_GRAPHICS_SUBMIT_BOS];
+ };
+ /* Kernel-independent, restricted A505 bypass raster profile. Same-owner public
+  * ranges must be supplied by the actual BO core. */
+diff --git a/bsd/dev/santoni_gpu_raster_rules.h b/bsd/dev/santoni_gpu_raster_rules.h
+index 54c9c7d..467fdb5 100644
+--- a/bsd/dev/santoni_gpu_raster_rules.h
++++ b/bsd/dev/santoni_gpu_raster_rules.h
+@@ -768,7 +768,7 @@ static const struct sgpu_pm4_rule raster_rules[]={
+  {.reg=0xe385,.allowed_bits=UINT32_C(0x800),.required_mask=UINT32_C(0xfffff7ff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* PC_PRIM_VTX_CNTL */
+  {.reg=0xe388,.allowed_bits=UINT32_C(0x12),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x12),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* PC_RASTER_CNTL */
+  {.reg=0xe389,.allowed_bits=UINT32_C(0xff),.required_mask=UINT32_C(0xffffff00),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* PC_CLIP_CNTL */
+- {.reg=0xe38c,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0xffffffff),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* PC_RESTART_INDEX */
++ {.reg=0xe38c,.allowed_bits=UINT32_C(0xffffffff),.required_mask=UINT32_C(0x0),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* PC_RESTART_INDEX */
+  {.reg=0xe38d,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* PC_GS_LAYERED */
+  {.reg=0xe38e,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* PC_GS_PARAM */
+  {.reg=0xe38f,.allowed_bits=UINT32_C(0x0),.required_mask=UINT32_C(0xffffffff),.required_value=UINT32_C(0x0),.alignment=4u,.minimum_bytes=4u,.kind=SG_PM4_VALUE}, /* PC_HS_PARAM */
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 5876f2f..93d601c 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -67,6 +67,8 @@
+ SYSCTL_DECL(_kern_ugg);
+ extern volatile uint32_t gUggTouchActivityGen;
+ volatile uint32_t gUggTouchActivityGen;
++extern volatile uint32_t gUggDisplayOff;
++static uint32_t santoni_i2c_half_us = 3u;
+ 
+ static void santoni_log_start(void);
+ static void santoni_keys_start(void);
+@@ -4096,57 +4098,57 @@ santoni_i2c_scl_high(vm_offset_t tlmm)
+ static bool
+ santoni_i2c_start(vm_offset_t tlmm)
+ {
++	uint32_t d = santoni_i2c_half_us;
+ 	tlmm_gpio_in(tlmm, PIN_SDA);
+ 	if (!santoni_i2c_scl_high(tlmm)) return false;
+-	santoni_udelay(20);
++	santoni_udelay(d * 2u);
+ 	if (!tlmm_gpio_get(tlmm, PIN_SDA)) {
+ 		santoni_i2c_diag.error = "SDA stuck low";
+ 		return false;
+ 	}
+ 	tlmm_gpio_out_low(tlmm, PIN_SDA);
+-	santoni_udelay(5);
++	santoni_udelay(d);
+ 	tlmm_gpio_out_low(tlmm, PIN_SCL);
+-	santoni_udelay(5);
++	santoni_udelay(d);
+ 	return true;
+ }
+ 
+ static bool
+ santoni_i2c_stop(vm_offset_t tlmm)
+ {
++	uint32_t d = santoni_i2c_half_us;
+ 	tlmm_gpio_out_low(tlmm, PIN_SDA);
+-	santoni_udelay(5);
++	santoni_udelay(d);
+ 	bool ok = santoni_i2c_scl_high(tlmm);
+-	santoni_udelay(5);
++	santoni_udelay(d);
+ 	tlmm_gpio_in(tlmm, PIN_SDA);
+-	santoni_udelay(5);
++	santoni_udelay(d);
+ 	return ok;
+ }
+ 
+ static bool
+ santoni_i2c_write(vm_offset_t tlmm, uint8_t byte)
+ {
++	uint32_t d = santoni_i2c_half_us;
+ 	for (int i = 7; i >= 0; i--) {
+ 		if ((byte >> i) & 1) {
+ 			tlmm_gpio_in(tlmm, PIN_SDA);
+ 		} else {
+ 			tlmm_gpio_out_low(tlmm, PIN_SDA);
+ 		}
+-		/* Preserve the existing 15 us setup/high/low intervals. */
+-		santoni_udelay(15);
++		santoni_udelay(d);
+ 		if (!santoni_i2c_scl_high(tlmm)) return false;
+-		/* tHIGH >= 4 us; sample after the bus has settled. */
+-		santoni_udelay(15);
++		santoni_udelay(d);
+ 		tlmm_gpio_out_low(tlmm, PIN_SCL);
+-		/* tLOW >= 4.7 us */
+-		santoni_udelay(15);
++		santoni_udelay(d);
+ 	}
+ 	tlmm_gpio_in(tlmm, PIN_SDA);
+-	santoni_udelay(15);
++	santoni_udelay(d);
+ 	if (!santoni_i2c_scl_high(tlmm)) return false;
+-	santoni_udelay(15);
++	santoni_udelay(d);
+ 	bool ack = (tlmm_gpio_get(tlmm, PIN_SDA) == 0);
+ 	tlmm_gpio_out_low(tlmm, PIN_SCL);
+-	santoni_udelay(15);
++	santoni_udelay(d);
+ 	if (!ack) santoni_i2c_diag.error = "NACK";
+ 	return ack;
+ }
+@@ -4154,12 +4156,13 @@ santoni_i2c_write(vm_offset_t tlmm, uint8_t byte)
+ static bool
+ santoni_i2c_read(vm_offset_t tlmm, uint8_t *out, bool ack)
+ {
++	uint32_t d = santoni_i2c_half_us;
+ 	uint8_t byte = 0;
+ 	tlmm_gpio_in(tlmm, PIN_SDA);
+ 	for (int i = 7; i >= 0; i--) {
+-		santoni_udelay(15);
++		santoni_udelay(d);
+ 		if (!santoni_i2c_scl_high(tlmm)) return false;
+-		santoni_udelay(15);
++		santoni_udelay(d);
+ 		if (tlmm_gpio_get(tlmm, PIN_SDA)) {
+ 			byte |= (1U << i);
+ 		}
+@@ -4170,11 +4173,11 @@ santoni_i2c_read(vm_offset_t tlmm, uint8_t *out, bool ack)
+ 	} else {
+ 		tlmm_gpio_in(tlmm, PIN_SDA);
+ 	}
+-	santoni_udelay(15);
++	santoni_udelay(d);
+ 	if (!santoni_i2c_scl_high(tlmm)) return false;
+-	santoni_udelay(15);
++	santoni_udelay(d);
+ 	tlmm_gpio_out_low(tlmm, PIN_SCL);
+-	santoni_udelay(15);
++	santoni_udelay(d);
+ 	tlmm_gpio_in(tlmm, PIN_SDA);
+ 	*out = byte;
+ 	return true;
+@@ -6260,19 +6263,27 @@ santoni_ft5435_read_points(vm_offset_t tlmm, struct santoni_touch_point *pts, in
+ 	if (santoni_ft_version == SANTONI_FT_UNKNOWN &&
+ 	    !santoni_ft5435_identify(tlmm)) return -1;
+ 	bool m06 = santoni_ft_version == SANTONI_FT_M06;
+-	if (!santoni_ft5435_read(tlmm, m06 ? FT5435_CMD_REPORT : 0x00,
+-	    buf, m06 ? FT5435_REPORT_LEN : sizeof(buf))) return -1;
++	int slots = FT5435_MAX_POINTS;
+ 	if (m06) {
++		if (!santoni_ft5435_read(tlmm, FT5435_CMD_REPORT, buf, FT5435_REPORT_LEN))
++			return -1;
+ 		if (buf[0] != 0xaa || buf[1] != 0xaa ||
+ 		    buf[2] != FT5435_REPORT_LEN) return -2;
+ 		uint8_t crc = 0;
+ 		for (int i = 0; i < FT5435_REPORT_LEN - 1; i++) crc ^= buf[i];
+ 		if (crc != buf[FT5435_REPORT_LEN - 1]) return -2;
+-	} else if ((buf[2] & 0x0f) > FT5435_MAX_POINTS) {
+-		return -2;
++	} else {
++		/* Two-stage read: fetch 3-byte header first (0.4ms); only read active point slots. */
++		if (!santoni_ft5435_read(tlmm, 0x00, buf, 3)) return -1;
++		uint8_t td = buf[2] & 0x0fu;
++		if (td == 0u || (td == 0x0fu && (buf[2] == 0xffu || buf[0] == 0x00u)))
++			return 0;
++		if (td > FT5435_MAX_POINTS) return -2;
++		slots = (int)td;
++		if (!santoni_ft5435_read(tlmm, 0x03, buf + 3, (size_t)slots * 6u)) return -1;
+ 	}
+ 	int n = 0;
+-	for (int i = 0; i < FT5435_MAX_POINTS && n < max_pts; i++) {
++	for (int i = 0; i < slots && n < max_pts; i++) {
+ 		const uint8_t *p = buf + (m06 ? 5 + i * 4 : 3 + i * 6);
+ 		int ev = p[0] >> 6;
+ 		if (ev == FT5435_EVENT_RESERVED || (m06 && ev == 0)) continue;
+@@ -6540,9 +6551,21 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 	santoni_pin_log(tlmm, "touch-sda", PIN_SDA);
+ 	santoni_pin_log(tlmm, "touch-scl", PIN_SCL);
+ 
++	{
++		int i2c_us = 3;
++		(void)PE_parse_boot_argn("ugg_touch_i2c_us", &i2c_us, sizeof(i2c_us));
++		if (i2c_us < 2) i2c_us = 2;
++		if (i2c_us > 15) i2c_us = 15;
++		santoni_i2c_half_us = (uint32_t)i2c_us;
++	}
+ 	/* Device-tree pin states: GPIO, pull-up, 2 mA for keys/I2C, 8 mA
+-	 * for the touch reset and interrupt lines. */
++	 * for the touch reset and interrupt lines. Enable TLMM hardware falling-edge
++	 * raw-status latch (INTR_DECT_CTL=2 NEG_EDGE | RAW_STATUS_EN=1, GIC EN=0)
++	 * so even a 10 us INT pulse is latched until read. */
+ 	tlmm_gpio_in_cfg(tlmm, PIN_TOUCH_INT, TLMM_PULL_UP | TLMM_DRV_8MA);
++	*(volatile uint32_t *)(tlmm + PIN_TOUCH_INT * 0x1000UL + 0x08UL) = 0x18u;
++	*(volatile uint32_t *)(tlmm + PIN_TOUCH_INT * 0x1000UL + 0x0cUL) = 0u;
++	__asm__ volatile("dmb ish" ::: "memory");
+ 	tlmm_gpio_in(tlmm, PIN_SDA);
+ 	if (!santoni_i2c_scl_high(tlmm))
+ 		printf("SANTONI TOUCH: SCL low before reset\n");
+@@ -6665,23 +6688,35 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 			}
+ 		}
+ 
+-		/* DT specifies a falling-edge INT: its pulse may end before the
+-		 * thread samples it. Poll at 50 ms idle and every tick while a
+-		 * contact is active, including its final UP after INT deasserts. */
++		if (__atomic_load_n(&gUggDisplayOff, __ATOMIC_RELAXED) != 0u) {
++			for (int id = 0; id < 10; id++) {
++				if (active[id]) {
++					active[id] = false;
++					sweet_hid_touch(id, 0, last_x[id], last_y[id]);
++				}
++			}
++			delay_for_interval(50, NSEC_PER_MSEC);
++			continue;
++		}
++		/* Check live INT low AND MSM8940 TLMM hardware falling-edge latch (+0x0c). */
+ 		bool touching = false;
+ 		for (int id = 0; id < 10; id++) touching |= active[id];
+ 		tick++;
+ 		bool int_low = (tlmm_gpio_get(tlmm, PIN_TOUCH_INT) == 0);
++		volatile uint32_t *int_sts = (volatile uint32_t *)(tlmm + PIN_TOUCH_INT * 0x1000UL + 0x0cUL);
++		bool int_latched = ((*int_sts) & 1u) != 0u;
++		if (int_latched) {
++			*int_sts = 0u;
++			__asm__ volatile("dmb ish" ::: "memory");
++		}
+ 		bool poll_now = false;
+ 		if (santoni_gt9xx_addr) {
+-			poll_now = int_low || touching ||
+-			    (last_rc >= 0 ? (tick % 20) == 0 : (tick % 100) == 0);
++			poll_now = int_low || int_latched || touching ||
++			    (last_rc >= 0 ? (tick % 10) == 0 : (tick % 50) == 0);
+ 		} else if (last_rc == -1) {
+-			poll_now = touching || (tick % 100) == 0;
+-		} else if (last_rc < 0) {
+-			poll_now = int_low || touching || (tick % 100) == 0;
++			poll_now = touching || int_latched || (tick % 50) == 0;
+ 		} else {
+-			poll_now = int_low || touching || (tick % 50) == 0;
++			poll_now = int_low || int_latched || touching || (tick % 10) == 0;
+ 		}
+ 		if (poll_now) {
+ 			struct santoni_touch_point pts[10];
+@@ -6747,8 +6782,685 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 			}
+ 		}
+ 
++		/* 5 ms (~190 Hz) while touching/latched; 10 ms ultra-low-overhead latch check when idle. */
++		delay_for_interval((touching || int_low || int_latched) ? 5u : 10u, NSEC_PER_MSEC);
++	}
++}
++
++
++/* -----------------------------------------------------------------------------
++ * UGG Wave 2: microSD Card Slot Driver (polled SDHCI MSM v4, SDCC2 @ 0x07864000)
++ * Hardware verified from ugg-pristine.dtb (/soc/sdhci@7864900):
++ *   - Core MMIO 0x07864000 (+0x000), HC MMIO 0x07864900 (+0x900)
++ *   - GCC SDCC2 clocks @ 0x01843000 (CMD +0x04, CFG +0x08, M/N/D +0x0c..+0x14,
++ *     APPS_CBCR +0x18, AHB_CBCR +0x1c)
++ *   - PM8937 L11 (vdd 2.95 V) & L12 (vdd-io 2.95 V) via santoni_rpm_ldo()
++ *   - Card Detect: TLMM GPIO 67 (0x01043000)
++ * Exposes /dev/ugg_sd0 (whole card) and /dev/ugg_sd0s1 (partition 1 if present),
++ * plus sysctls kern.ugg.{sd_present,sd_mb,sd_rescan}. Opt-out: uggsd=0.
++ * Completely independent from SDCC1 eMMC (se) and strictly non-fatal on absence.
++ * ----------------------------------------------------------------------------- */
++#define UGG_SDCC2_PHYS          0x07864000UL
++#define UGG_SDCC2_SIZE          0x1000UL
++#define UGG_GCC_SDCC2_PHYS      0x01843000UL
++#define UGG_GCC_SDCC2_SIZE      0x1000UL
++#define UGG_SDCC2_CD_GPIO       67u
++#define UGG_SD_BLOCK            512u
++#define UGG_SD_BOUNCE_BYTES     (64u * 1024u)
++
++static LCK_GRP_DECLARE(ugg_sd_grp, "ugg_sd");
++static LCK_MTX_DECLARE(ugg_sd_lock, &ugg_sd_grp);
++
++static struct {
++	vm_offset_t regs;       /* 0x07864000 (+0x000 core, +0x900 HC) */
++	vm_offset_t gcc;        /* 0x01843000 */
++	vm_offset_t cd_gpio;    /* TLMM GPIO 67 */
++	vm_offset_t bounce;     /* 64 KiB kernel bounce buffer */
++	bool mapped;
++	bool nodes_made;
++	bool present;
++	bool sdhc;
++	uint32_t rca;
++	uint64_t total_blocks;
++	uint64_t part1_start;
++	uint64_t part1_blocks;
++	int bmajor;
++	int cmajor;
++	int last_cd;
++	volatile uint32_t rescan_req;
++} ugg_sd;
++
++static inline uint32_t ugg_sd_core_rd(uint32_t off) { return *(volatile uint32_t *)(ugg_sd.regs + off); }
++static inline void ugg_sd_core_wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(ugg_sd.regs + off) = v; }
++static inline uint32_t ugg_sd_hc_rd(uint32_t off) { return *(volatile uint32_t *)(ugg_sd.regs + 0x900u + off); }
++static inline uint16_t ugg_sd_hc_rd16(uint32_t off) { return *(volatile uint16_t *)(ugg_sd.regs + 0x900u + off); }
++static inline uint8_t ugg_sd_hc_rd8(uint32_t off) { return *(volatile uint8_t *)(ugg_sd.regs + 0x900u + off); }
++static inline void ugg_sd_hc_wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(ugg_sd.regs + 0x900u + off) = v; }
++static inline void ugg_sd_hc_wr16(uint32_t off, uint16_t v) { *(volatile uint16_t *)(ugg_sd.regs + 0x900u + off) = v; }
++static inline void ugg_sd_hc_wr8(uint32_t off, uint8_t v) { *(volatile uint8_t *)(ugg_sd.regs + 0x900u + off) = v; }
++
++static bool
++ugg_sd_gcc_enable_and_rate(const struct santoni_gcc_rate *r)
++{
++	if (!ugg_sd.gcc) return false;
++	volatile uint32_t *g = (volatile uint32_t *)ugg_sd.gcc;
++	/* Enable AHB (+0x1c) and APPS (+0x18) branch clocks first. */
++	g[0x1cu / 4] |= 1u;
++	__builtin_arm_dsb(DSB_SY);
++	for (unsigned i = 0; i < 500u && (g[0x1cu / 4] & GCC_CBCR_CLK_OFF); i++)
++		santoni_udelay(1);
++	g[0x18u / 4] |= 1u;
++	__builtin_arm_dsb(DSB_SY);
++
++	/* Program SDCC2 APPS RCG (exact same layout as SDCC1). */
++	g[0x0cu / 4] = r->m;
++	g[0x10u / 4] = r->n;
++	g[0x14u / 4] = r->d;
++	uint32_t cfg = g[0x08u / 4];
++	cfg &= ~(GCC_CFG_DIV_MASK | GCC_CFG_SEL_MASK | GCC_CFG_MODE_MASK);
++	cfg |= r->cfg;
++	g[0x08u / 4] = cfg;
++	__builtin_arm_dsb(DSB_SY);
++	g[0x04u / 4] |= GCC_CMD_UPDATE;
++	__builtin_arm_dsb(DSB_SY);
++	for (unsigned i = 0; i < 1000u && (g[0x04u / 4] & GCC_CMD_UPDATE); i++)
++		santoni_udelay(1);
++	for (unsigned i = 0; i < 500u && (g[0x18u / 4] & GCC_CBCR_CLK_OFF); i++)
++		santoni_udelay(1);
++	return (g[0x04u / 4] & GCC_CMD_UPDATE) == 0u;
++}
++
++static bool
++ugg_sd_reset(uint8_t mask)
++{
++	ugg_sd_hc_wr8(SDHCI_SOFTWARE_RESET, mask);
++	for (unsigned i = 0; i < 50000u; i++) {
++		if ((ugg_sd_hc_rd8(SDHCI_SOFTWARE_RESET) & mask) == 0u) {
++			ugg_sd_hc_wr(SDHCI_INT_STATUS, ugg_sd_hc_rd(SDHCI_INT_STATUS));
++			return true;
++		}
++		santoni_udelay(1);
++	}
++	return false;
++}
++
++static void
++ugg_sd_pwrctl_ack(void)
++{
++	for (unsigned i = 0; i < 5000u; i++) {
++		uint32_t p = ugg_sd_core_rd(CORE_PWRCTL_STATUS) & CORE_PWRCTL_INT_MASK;
++		if (p) {
++			ugg_sd_core_wr(CORE_PWRCTL_CLEAR, p);
++			ugg_sd_core_wr(CORE_PWRCTL_CTL, CORE_PWRCTL_CTL_SUCCESS);
++			break;
++		}
++		santoni_udelay(1);
++	}
++}
++
++static bool
++ugg_sd_enable_clk(void)
++{
++	ugg_sd_hc_wr16(SDHCI_CLOCK_CONTROL, 0);
++	ugg_sd_hc_wr16(SDHCI_CLOCK_CONTROL, SDHCI_CLOCK_INT_EN);
++	for (unsigned i = 0; i < 20000u; i++) {
++		if (ugg_sd_hc_rd16(SDHCI_CLOCK_CONTROL) & SDHCI_CLOCK_INT_STABLE) {
++			ugg_sd_hc_wr16(SDHCI_CLOCK_CONTROL, SDHCI_CLOCK_INT_EN | SDHCI_CLOCK_CARD_EN);
++			return true;
++		}
++		santoni_udelay(1);
++	}
++	return false;
++}
++
++static int
++ugg_sd_cmd(uint8_t cmd, uint32_t arg, uint8_t flags, uint16_t xfer,
++    uint16_t blkcnt, uint32_t resp[4])
++{
++	uint32_t inh = SDHCI_CMD_INHIBIT | ((flags & (SDHCI_CMD_DATA | SDHCI_CMD_RESP_SHORT_BUSY)) ? SDHCI_DATA_INHIBIT : 0u);
++	for (unsigned i = 0; i < 100000u; i++) {
++		if ((ugg_sd_hc_rd(SDHCI_PRESENT_STATE) & inh) == 0u) break;
++		if (i == 99999u) return ETIMEDOUT;
++		santoni_udelay(1);
++	}
++	ugg_sd_hc_wr(SDHCI_INT_STATUS, ugg_sd_hc_rd(SDHCI_INT_STATUS));
++	if (flags & SDHCI_CMD_DATA) {
++		ugg_sd_hc_wr16(SDHCI_BLOCK_SIZE, SDHCI_MAKE_BLKSZ(7, UGG_SD_BLOCK));
++		ugg_sd_hc_wr16(SDHCI_BLOCK_COUNT, blkcnt);
++		ugg_sd_hc_wr16(SDHCI_TRANSFER_MODE, xfer);
++	}
++	ugg_sd_hc_wr(SDHCI_ARGUMENT, arg);
++	ugg_sd_hc_wr16(SDHCI_COMMAND, SDHCI_MAKE_CMD(cmd, flags));
++	for (unsigned i = 0; i < 150000u; i++) {
++		uint32_t st = ugg_sd_hc_rd(SDHCI_INT_STATUS);
++		if (st & 0xffff0000u) {
++			ugg_sd_hc_wr(SDHCI_INT_STATUS, st);
++			(void)ugg_sd_reset(0x06u);
++			return EIO;
++		}
++		if (st & 0x00000001u) { /* CMD_COMPLETE */
++			ugg_sd_hc_wr(SDHCI_INT_STATUS, 0x00000001u);
++			if (resp) {
++				resp[0] = ugg_sd_hc_rd(SDHCI_RESPONSE);
++				resp[1] = ugg_sd_hc_rd(SDHCI_RESPONSE + 4);
++				resp[2] = ugg_sd_hc_rd(SDHCI_RESPONSE + 8);
++				resp[3] = ugg_sd_hc_rd(SDHCI_RESPONSE + 12);
++			}
++			if ((flags & 3u) == SDHCI_CMD_RESP_SHORT_BUSY) {
++				for (unsigned w = 0; w < 250000u; w++) {
++					if (ugg_sd_hc_rd(SDHCI_PRESENT_STATE) & SDHCI_DATA_0_LVL_MASK)
++						break;
++					santoni_udelay(1);
++				}
++			}
++			return 0;
++		}
++		santoni_udelay(1);
++	}
++	(void)ugg_sd_reset(0x06u);
++	return ETIMEDOUT;
++}
++
++static int
++ugg_sd_pio_rw_locked(uint64_t lba, uint32_t nblks, void *buf, bool is_read)
++{
++	if (!ugg_sd.present || !nblks || lba + nblks > ugg_sd.total_blocks)
++		return EIO;
++	uint32_t *w = (uint32_t *)buf;
++	uint32_t rem = nblks;
++	uint64_t cur = lba;
++	while (rem > 0u) {
++		uint32_t chunk = rem > 64u ? 64u : rem;
++		uint32_t arg = ugg_sd.sdhc ? (uint32_t)cur : (uint32_t)(cur * UGG_SD_BLOCK);
++		uint8_t cmd = (chunk > 1u) ? (is_read ? 18u : 25u) : (is_read ? 17u : 24u);
++		uint16_t xfer = (is_read ? SDHCI_TRNS_READ : 0u) |
++		    ((chunk > 1u) ? (SDHCI_TRNS_MULTI | SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_AUTO_CMD12) : 0u);
++		uint8_t cflags = SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX | SDHCI_CMD_DATA;
++		int err = ugg_sd_cmd(cmd, arg, cflags, xfer, (uint16_t)chunk, NULL);
++		if (err) return err;
++		uint32_t want_bit = is_read ? 0x00000020u : 0x00000010u; /* BRR / BWR */
++		for (uint32_t b = 0; b < chunk; b++) {
++			for (unsigned i = 0; i < 250000u; i++) {
++				uint32_t st = ugg_sd_hc_rd(SDHCI_INT_STATUS);
++				if (st & 0xffff0000u) {
++					ugg_sd_hc_wr(SDHCI_INT_STATUS, st);
++					(void)ugg_sd_reset(0x06u);
++					return EIO;
++				}
++				if (st & want_bit) {
++					ugg_sd_hc_wr(SDHCI_INT_STATUS, want_bit);
++					break;
++				}
++				if (i == 249999u) {
++					(void)ugg_sd_reset(0x06u);
++					return ETIMEDOUT;
++				}
++				santoni_udelay(1);
++			}
++			for (unsigned k = 0; k < UGG_SD_BLOCK / 4u; k++) {
++				if (is_read) *w++ = ugg_sd_hc_rd(SDHCI_BUFFER);
++				else ugg_sd_hc_wr(SDHCI_BUFFER, *w++);
++			}
++		}
++		for (unsigned i = 0; i < 250000u; i++) {
++			uint32_t st = ugg_sd_hc_rd(SDHCI_INT_STATUS);
++			if (st & 0xffff0000u) {
++				ugg_sd_hc_wr(SDHCI_INT_STATUS, st);
++				(void)ugg_sd_reset(0x06u);
++				return EIO;
++			}
++			if (st & 0x00000002u) { /* XFER_COMPLETE */
++				ugg_sd_hc_wr(SDHCI_INT_STATUS, 0x00000002u);
++				break;
++			}
++			if (i == 249999u) {
++				(void)ugg_sd_reset(0x06u);
++				return ETIMEDOUT;
++			}
++			santoni_udelay(1);
++		}
++		cur += chunk;
++		rem -= chunk;
++	}
++	return 0;
++}
++
++static bool
++ugg_sd_probe_card_locked(void)
++{
++	ugg_sd.present = false;
++	ugg_sd.total_blocks = 0;
++	ugg_sd.part1_start = 0;
++	ugg_sd.part1_blocks = 0;
++	ugg_sd.rca = 0;
++	ugg_sd.sdhc = false;
++
++	if (!ugg_sd.mapped) return false;
++
++	/* Vote PM8937 L11 (2.95 V VDD) + L12 (2.95 V VDD-IO) on demand via RPM SMD. */
++	bool l11 = santoni_rpm_ldo(11u, 2950000u);
++	bool l12 = santoni_rpm_ldo(12u, 2950000u);
++	delay_for_interval(15, NSEC_PER_MSEC);
++
++	if (!ugg_sd_gcc_enable_and_rate(&santoni_gcc_rates[SANTONI_GCC_RATE_400K])) {
++		printf("UGG SD: GCC SDCC2 400 kHz failed\n");
++		return false;
++	}
++	/* Switch SDCC2 vendor core into HC mode and reset HC. */
++	ugg_sd_core_wr(CORE_HC_MODE, ugg_sd_core_rd(CORE_HC_MODE) | 1u);
++	__builtin_arm_dsb(DSB_SY);
++	if (!ugg_sd_reset(0x01u)) {
++		printf("UGG SD: HC reset timeout\n");
++		return false;
++	}
++	ugg_sd_hc_wr(CORE_VENDOR_SPEC, CORE_VENDOR_SPEC_BOARD_VAL);
++	ugg_sd_hc_wr8(SDHCI_POWER_CONTROL, 0x0fu); /* 3.3V bus power on */
++	ugg_sd_pwrctl_ack();
++	ugg_sd_hc_wr8(SDHCI_HOST_CONTROL, 0x00u);  /* 1-bit, DS */
++	ugg_sd_hc_wr16(SDHCI_HOST_CONTROL2, 0x0000u);
++	ugg_sd_hc_wr8(SDHCI_TIMEOUT_CONTROL, 0x0eu);
++	ugg_sd_hc_wr(SDHCI_INT_ENABLE, 0xffffffffu);
++	ugg_sd_hc_wr(SDHCI_SIGNAL_ENABLE, 0u);
++	if (!ugg_sd_enable_clk()) {
++		printf("UGG SD: card clock failed to stabilize\n");
++		return false;
++	}
++	delay_for_interval(5, NSEC_PER_MSEC);
++
++	/* CMD0: GO_IDLE_STATE */
++	(void)ugg_sd_cmd(0u, 0u, 0u, 0u, 0u, NULL);
++	delay_for_interval(2, NSEC_PER_MSEC);
++
++	/* CMD8: SEND_IF_COND (2.7-3.6V, check pattern 0xaa) */
++	uint32_t r[4] = {0};
++	bool v2 = (ugg_sd_cmd(8u, 0x000001aau, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r) == 0 &&
++	    (r[0] & 0xfffu) == 0x1aau);
++
++	/* ACMD41: SD_SEND_OP_COND loop (up to 1.0 s) */
++	uint32_t ocr = 0;
++	bool ready = false;
++	for (unsigned attempt = 0; attempt < 100u; attempt++) {
++		if (ugg_sd_cmd(55u, 0u, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r) != 0)
++			break;
++		uint32_t arg = 0x00ff8000u | (v2 ? 0x40000000u : 0u);
++		if (ugg_sd_cmd(41u, arg, SDHCI_CMD_RESP_SHORT, 0, 0, r) != 0)
++			break;
++		ocr = r[0];
++		if (ocr & 0x80000000u) {
++			ready = true;
++			break;
++		}
+ 		delay_for_interval(10, NSEC_PER_MSEC);
+ 	}
++	if (!ready) {
++		printf("UGG SD: no microSD card responded (cd=%d L11=%d L12=%d v2=%d)\n",
++		    ugg_sd.last_cd, l11 ? 1 : 0, l12 ? 1 : 0, v2 ? 1 : 0);
++		return false;
++	}
++	ugg_sd.sdhc = (ocr & 0x40000000u) != 0u;
++
++	/* CMD2: ALL_SEND_CID */
++	if (ugg_sd_cmd(2u, 0u, SDHCI_CMD_RESP_LONG | SDHCI_CMD_CRC, 0, 0, r) != 0)
++		return false;
++	/* CMD3: SEND_RELATIVE_ADDR */
++	if (ugg_sd_cmd(3u, 0u, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r) != 0)
++		return false;
++	ugg_sd.rca = r[0] & 0xffff0000u;
++	if (!ugg_sd.rca) return false;
++
++	/* CMD9: SEND_CSD (note: SDHCI shifts R2 right by 8 bits -> bits [127:8] in r[3..0]) */
++	if (ugg_sd_cmd(9u, ugg_sd.rca, SDHCI_CMD_RESP_LONG | SDHCI_CMD_CRC, 0, 0, r) != 0)
++		return false;
++	uint32_t csd_struct = (r[3] >> 22) & 3u;
++	if (csd_struct == 1u) {
++		/* CSD v2.0 (SDHC/SDXC): C_SIZE = bits [69:48] -> shifted by 8 = bits [61:40] */
++		uint64_t c_size = (((uint64_t)(r[2] & 0x3fu)) << 16) | ((r[1] >> 16) & 0xffffu);
++		ugg_sd.total_blocks = (c_size + 1ull) * 1024ull;
++	} else {
++		/* CSD v1.0 (SDSC) */
++		uint32_t read_bl_len = (r[2] >> 8) & 0xfu;
++		uint32_t c_size = ((r[2] & 0x3u) << 10) | ((r[1] >> 22) & 0x3ffu);
++		uint32_t c_mult = (r[1] >> 7) & 0x7u;
++		uint64_t bytes = (uint64_t)(c_size + 1u) << (c_mult + 2u + read_bl_len);
++		ugg_sd.total_blocks = bytes / UGG_SD_BLOCK;
++	}
++	if (ugg_sd.total_blocks < 2048ull) return false;
++
++	/* CMD7: SELECT_CARD */
++	if (ugg_sd_cmd(7u, ugg_sd.rca, SDHCI_CMD_RESP_SHORT_BUSY | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r) != 0)
++		return false;
++	/* CMD16: SET_BLOCKLEN = 512 (needed for SDSC, harmless for SDHC) */
++	(void)ugg_sd_cmd(16u, UGG_SD_BLOCK, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r);
++
++	/* Switch to 4-bit bus via ACMD6 (arg=2) and raise clock to 25 MHz DS. */
++	if (ugg_sd_cmd(55u, ugg_sd.rca, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r) == 0 &&
++	    ugg_sd_cmd(6u, 2u, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, 0, 0, r) == 0) {
++		ugg_sd_hc_wr8(SDHCI_HOST_CONTROL, SDHCI_CTRL_4BITBUS);
++	}
++	ugg_sd_hc_wr16(SDHCI_CLOCK_CONTROL, 0);
++	(void)ugg_sd_gcc_enable_and_rate(&santoni_gcc_rates[SANTONI_GCC_RATE_25M]);
++	(void)ugg_sd_enable_clk();
++
++	ugg_sd.present = true;
++
++	/* Inspect LBA 0 MBR (and protective GPT LBA 2) for partition 1 bounds. */
++	uint8_t sec0[UGG_SD_BLOCK];
++	if (ugg_sd_pio_rw_locked(0, 1, sec0, true) == 0 && sec0[510] == 0x55 && sec0[511] == 0xaa) {
++		uint8_t ptype = sec0[0x1be + 4];
++		uint32_t pstart = (uint32_t)sec0[0x1be + 8] | ((uint32_t)sec0[0x1be + 9] << 8) |
++		    ((uint32_t)sec0[0x1be + 10] << 16) | ((uint32_t)sec0[0x1be + 11] << 24);
++		uint32_t pcnt = (uint32_t)sec0[0x1be + 12] | ((uint32_t)sec0[0x1be + 13] << 8) |
++		    ((uint32_t)sec0[0x1be + 14] << 16) | ((uint32_t)sec0[0x1be + 15] << 24);
++		if (ptype == 0xee) {
++			/* GPT: check partition entry 0 at LBA 2 */
++			uint8_t sec2[UGG_SD_BLOCK];
++			if (ugg_sd_pio_rw_locked(2, 1, sec2, true) == 0) {
++				uint64_t flba = 0, llba = 0;
++				memcpy(&flba, sec2 + 32, 8);
++				memcpy(&llba, sec2 + 40, 8);
++				if (flba > 0 && llba >= flba && llba < ugg_sd.total_blocks) {
++					ugg_sd.part1_start = flba;
++					ugg_sd.part1_blocks = llba - flba + 1ull;
++				}
++			}
++		} else if (ptype != 0 && pstart > 0 && pcnt > 0 &&
++		    (uint64_t)pstart + (uint64_t)pcnt <= ugg_sd.total_blocks) {
++			ugg_sd.part1_start = pstart;
++			ugg_sd.part1_blocks = pcnt;
++		}
++	}
++
++	printf("UGG SD: microSD READY (%s, %llu MiB, %llu blks, part1=%llu+%llu, 4-bit 25MHz)\n",
++	    ugg_sd.sdhc ? "SDHC/SDXC" : "SDSC",
++	    (unsigned long long)((ugg_sd.total_blocks * UGG_SD_BLOCK) >> 20),
++	    (unsigned long long)ugg_sd.total_blocks,
++	    (unsigned long long)ugg_sd.part1_start,
++	    (unsigned long long)ugg_sd.part1_blocks);
++	return true;
++}
++
++static void
++ugg_sd_minor_bounds(dev_t dev, uint64_t *start, uint64_t *nblks)
++{
++	if (minor(dev) == 1 && ugg_sd.part1_blocks > 0) {
++		*start = ugg_sd.part1_start;
++		*nblks = ugg_sd.part1_blocks;
++	} else if (minor(dev) == 0) {
++		*start = 0;
++		*nblks = ugg_sd.total_blocks;
++	} else {
++		*start = 0;
++		*nblks = 0;
++	}
++}
++
++static int ugg_sd_open(dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	uint64_t s, n;
++	ugg_sd_minor_bounds(dev, &s, &n);
++	return (ugg_sd.present && n > 0) ? 0 : ENXIO;
++}
++
++static int ugg_sd_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++ugg_sd_strategy(struct buf *bp)
++{
++	uint64_t pstart = 0, pnblks = 0;
++	ugg_sd_minor_bounds(buf_device(bp), &pstart, &pnblks);
++	if (!ugg_sd.present || pnblks == 0 || !ugg_sd.bounce) {
++		buf_seterror(bp, ENXIO);
++		buf_biodone(bp);
++		return;
++	}
++	uint64_t part_bytes = pnblks * UGG_SD_BLOCK;
++	uint64_t off = (uint64_t)buf_blkno(bp) * UGG_SD_BLOCK;
++	uint32_t count = buf_count(bp);
++	bool rd = (buf_flags(bp) & B_READ) != 0;
++	caddr_t vaddr = NULL;
++	int error = 0;
++	if (off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto out;
++	}
++	if (count == 0) goto out;
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto out;
++	}
++	bool user = (buf_flags(bp) & B_PHYS) != 0 && !santoni_kernel_address(vaddr);
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t lba = pos / UGG_SD_BLOCK;
++		uint32_t skip = (uint32_t)(pos % UGG_SD_BLOCK);
++		uint32_t want = MIN(count - done, (uint32_t)UGG_SD_BOUNCE_BYTES - skip);
++		uint32_t blocks = (skip + want + UGG_SD_BLOCK - 1u) / UGG_SD_BLOCK;
++		char *bounce = (char *)ugg_sd.bounce;
++		bool partial = (skip != 0u) || ((want % UGG_SD_BLOCK) != 0u);
++		if (rd) {
++			lck_mtx_lock(&ugg_sd_lock);
++			error = ugg_sd_pio_rw_locked(pstart + lba, blocks, bounce, true);
++			if (!error && !user) memcpy(vaddr + done, bounce + skip, want);
++			lck_mtx_unlock(&ugg_sd_lock);
++			if (!error && user) error = copyout(bounce + skip, (user_addr_t)(vaddr + done), want);
++		} else {
++			if (partial) {
++				lck_mtx_lock(&ugg_sd_lock);
++				error = ugg_sd_pio_rw_locked(pstart + lba, blocks, bounce, true);
++				lck_mtx_unlock(&ugg_sd_lock);
++				if (error) break;
++			}
++			if (user) error = copyin((user_addr_t)(vaddr + done), bounce + skip, want);
++			else memcpy(bounce + skip, vaddr + done, want);
++			if (!error) {
++				lck_mtx_lock(&ugg_sd_lock);
++				error = ugg_sd_pio_rw_locked(pstart + lba, blocks, bounce, false);
++				lck_mtx_unlock(&ugg_sd_lock);
++			}
++		}
++		if (error) break;
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++	buf_unmap(bp);
++out:
++	if (error) buf_seterror(bp, error);
++	buf_biodone(bp);
++}
++
++static int
++ugg_sd_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	uint64_t pstart = 0, pnblks = 0;
++	ugg_sd_minor_bounds(dev, &pstart, &pnblks);
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = UGG_SD_BLOCK;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = pnblks;
++		return 0;
++	case DKIOCISWRITABLE:
++	case DKIOCISSOLIDSTATE:
++		*f = 1;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE:
++		return 0;
++	case DKIOCGETFEATURES:
++		*f = DK_FEATURE_BARRIER;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = UGG_SD_BOUNCE_BYTES / UGG_SD_BLOCK;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int ugg_sd_psize(dev_t dev)
++{
++	uint64_t s, n;
++	ugg_sd_minor_bounds(dev, &s, &n);
++	return (ugg_sd.present && n > 0) ? (int)MIN(n, (uint64_t)INT_MAX) : -1;
++}
++
++static int
++ugg_sd_uio(dev_t dev, struct uio *uio, bool rd)
++{
++	uint64_t pstart = 0, pnblks = 0;
++	ugg_sd_minor_bounds(dev, &pstart, &pnblks);
++	if (!ugg_sd.present || pnblks == 0) return ENXIO;
++	uint64_t part_bytes = pnblks * UGG_SD_BLOCK;
++	vm_offset_t bounce = 0;
++	if (kmem_alloc(kernel_map, &bounce, UGG_SD_BOUNCE_BYTES, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
++		return ENOMEM;
++	int error = 0;
++	while (uio_resid(uio) > 0) {
++		uint64_t off = (uint64_t)uio_offset(uio);
++		if (off >= part_bytes) break;
++		uint64_t lba = off / UGG_SD_BLOCK;
++		uint32_t skip = (uint32_t)(off % UGG_SD_BLOCK);
++		uint64_t maxw = MIN((uint64_t)uio_resid(uio), part_bytes - off);
++		uint32_t want = (uint32_t)MIN(maxw, (uint64_t)(UGG_SD_BOUNCE_BYTES - skip));
++		uint32_t blocks = (skip + want + UGG_SD_BLOCK - 1u) / UGG_SD_BLOCK;
++		if (rd) {
++			lck_mtx_lock(&ugg_sd_lock);
++			error = ugg_sd_pio_rw_locked(pstart + lba, blocks, (void *)bounce, true);
++			lck_mtx_unlock(&ugg_sd_lock);
++			if (!error) error = uiomove((caddr_t)(bounce + skip), (int)want, uio);
++		} else {
++			if (skip || (want % UGG_SD_BLOCK)) {
++				lck_mtx_lock(&ugg_sd_lock);
++				error = ugg_sd_pio_rw_locked(pstart + lba, blocks, (void *)bounce, true);
++				lck_mtx_unlock(&ugg_sd_lock);
++				if (error) break;
++			}
++			error = uiomove((caddr_t)(bounce + skip), (int)want, uio);
++			if (!error) {
++				lck_mtx_lock(&ugg_sd_lock);
++				error = ugg_sd_pio_rw_locked(pstart + lba, blocks, (void *)bounce, false);
++				lck_mtx_unlock(&ugg_sd_lock);
++			}
++		}
++		if (error) break;
++	}
++	kmem_free(kernel_map, bounce, UGG_SD_BOUNCE_BYTES);
++	return error;
++}
++
++static int ugg_sd_read(dev_t dev, struct uio *uio, __unused int ioflag) { return ugg_sd_uio(dev, uio, true); }
++static int ugg_sd_write(dev_t dev, struct uio *uio, __unused int ioflag) { return ugg_sd_uio(dev, uio, false); }
++
++static const struct bdevsw ugg_sd_bdevsw = {
++	.d_open = ugg_sd_open, .d_close = ugg_sd_close,
++	.d_strategy = ugg_sd_strategy, .d_ioctl = ugg_sd_ioctl,
++	.d_dump = eno_dump, .d_psize = ugg_sd_psize, .d_type = D_DISK,
++};
++static const struct cdevsw ugg_sd_cdevsw = {
++	.d_open = ugg_sd_open, .d_close = ugg_sd_close,
++	.d_read = ugg_sd_read, .d_write = ugg_sd_write, .d_ioctl = ugg_sd_ioctl,
++	.d_stop = eno_stop, .d_reset = eno_reset, .d_ttys = NULL,
++	.d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc, .d_type = D_DISK,
++};
++
++static int ugg_sd_present_sysctl SYSCTL_HANDLER_ARGS
++{
++	int v = ugg_sd.present ? 1 : 0;
++	return sysctl_handle_int(oidp, &v, 0, req);
++}
++SYSCTL_PROC(_kern_ugg, OID_AUTO, sd_present, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, ugg_sd_present_sysctl, "I", "UGG microSD card detected (0/1)");
++
++static int ugg_sd_mb_sysctl SYSCTL_HANDLER_ARGS
++{
++	int v = ugg_sd.present ? (int)((ugg_sd.total_blocks * UGG_SD_BLOCK) >> 20) : 0;
++	return sysctl_handle_int(oidp, &v, 0, req);
++}
++SYSCTL_PROC(_kern_ugg, OID_AUTO, sd_mb, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, ugg_sd_mb_sysctl, "I", "UGG microSD capacity in MiB");
++
++static int ugg_sd_rescan_sysctl SYSCTL_HANDLER_ARGS
++{
++	int v = 0;
++	int err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err == 0 && req->newptr != USER_ADDR_NULL && v != 0)
++		__atomic_fetch_add(&ugg_sd.rescan_req, 1u, __ATOMIC_RELAXED);
++	return err;
++}
++SYSCTL_PROC(_kern_ugg, OID_AUTO, sd_rescan, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, ugg_sd_rescan_sysctl, "I", "Trigger UGG microSD card rescan");
++
++static void
++ugg_sd_thread(__unused void *param, __unused wait_result_t wr)
++{
++	int en = 1;
++	(void)PE_parse_boot_argn("uggsd", &en, sizeof(en));
++	if (en == 0) {
++		printf("UGG SD: disabled via uggsd=0\n");
++		return;
++	}
++	/* Let boot finish early eMMC/touch bring-up first. */
++	delay_for_interval(1500, NSEC_PER_MSEC);
++
++	lck_mtx_lock(&ugg_sd_lock);
++	ugg_sd.regs = ml_io_map(UGG_SDCC2_PHYS, UGG_SDCC2_SIZE);
++	ugg_sd.gcc = ml_io_map(UGG_GCC_SDCC2_PHYS, UGG_GCC_SDCC2_SIZE);
++	ugg_sd.cd_gpio = ml_io_map(TLMM_BASE_PHYS + UGG_SDCC2_CD_GPIO * 0x1000UL, 0x1000UL);
++	if (kmem_alloc(kernel_map, &ugg_sd.bounce, UGG_SD_BOUNCE_BYTES, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
++		ugg_sd.bounce = 0;
++	if (!ugg_sd.regs || !ugg_sd.gcc || !ugg_sd.bounce) {
++		lck_mtx_unlock(&ugg_sd_lock);
++		printf("UGG SD: resource map failed\n");
++		return;
++	}
++	if (ugg_sd.cd_gpio) {
++		tlmm_gpio_in_cfg(ugg_sd.cd_gpio, 0, TLMM_PULL_UP);
++		ugg_sd.last_cd = tlmm_gpio_get(ugg_sd.cd_gpio, 0);
++	}
++	ugg_sd.mapped = true;
++
++	ugg_sd.bmajor = bdevsw_add(-1, &ugg_sd_bdevsw);
++	ugg_sd.cmajor = (ugg_sd.bmajor >= 0) ? cdevsw_add_with_bdev(-1, &ugg_sd_cdevsw, ugg_sd.bmajor) : -1;
++	if (ugg_sd.bmajor >= 0 && ugg_sd.cmajor >= 0) {
++		devfs_make_node(makedev(ugg_sd.bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ugg_sd0");
++		devfs_make_node(makedev(ugg_sd.cmajor, 0), DEVFS_CHAR,  UID_ROOT, GID_OPERATOR, 0640, "rugg_sd0");
++		devfs_make_node(makedev(ugg_sd.bmajor, 1), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ugg_sd0s1");
++		devfs_make_node(makedev(ugg_sd.cmajor, 1), DEVFS_CHAR,  UID_ROOT, GID_OPERATOR, 0640, "rugg_sd0s1");
++		ugg_sd.nodes_made = true;
++	}
++	(void)ugg_sd_probe_card_locked();
++	lck_mtx_unlock(&ugg_sd_lock);
++
++	uint32_t seen_req = __atomic_load_n(&ugg_sd.rescan_req, __ATOMIC_RELAXED);
++	for (;;) {
++		delay_for_interval(1000, NSEC_PER_MSEC);
++		int cd = ugg_sd.cd_gpio ? tlmm_gpio_get(ugg_sd.cd_gpio, 0) : ugg_sd.last_cd;
++		uint32_t cur_req = __atomic_load_n(&ugg_sd.rescan_req, __ATOMIC_RELAXED);
++		if (cd != ugg_sd.last_cd || cur_req != seen_req) {
++			seen_req = cur_req;
++			if (cd != ugg_sd.last_cd) {
++				delay_for_interval(150, NSEC_PER_MSEC); /* debounce tray switch */
++				cd = ugg_sd.cd_gpio ? tlmm_gpio_get(ugg_sd.cd_gpio, 0) : cd;
++			}
++			lck_mtx_lock(&ugg_sd_lock);
++			ugg_sd.last_cd = cd;
++			(void)ugg_sd_probe_card_locked();
++			lck_mtx_unlock(&ugg_sd_lock);
++		}
++	}
+ }
+ 
+ static void
+@@ -6764,6 +7476,9 @@ santoni_keys_start(void)
+ 	if (kernel_thread_start(santoni_keys_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	if (kernel_thread_start(ugg_sd_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ }
+ 
+ /*
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index eb85dea..df9d734 100644
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -21,6 +21,7 @@
+ #include <sys/param.h>
+ #include <string.h>
+ extern "C" {
++#include <kern/clock.h>
+ #include "../../../bsd/dev/santoni_gpu_graphics.h"
+ #include "../../../bsd/dev/santoni_gpu_graphics_hw.h"
+ #include "../../../bsd/dev/santoni_gpu_graphics_uapi.h"
+@@ -443,7 +444,11 @@ static bool __attribute__((noinline)) gfx_faulted(void *)
+ }
+ static bool __attribute__((noinline)) gfx_idle(void *) {return sgpu_graphics_hw_idle();}
+ static uint64_t __attribute__((noinline)) gfx_now(void *) {uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
+-static void __attribute__((noinline)) gfx_wait(void *,uint32_t us) {if (us<1000u) IODelay(us); else IOSleep((us+999)/1000);}
++static void __attribute__((noinline)) gfx_wait(void *,uint32_t us) {
++    if (us < 200u) IODelay(us);
++    else if (us < 1000u) delay_for_interval(us, NSEC_PER_USEC);
++    else IOSleep((us + 999u) / 1000u);
++}
+ 
+ } /* closed C callback namespace, easier to audit in the linked kernel */
+ 
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 5f4b22b..47679bd 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -46,6 +46,7 @@ extern "C" volatile uint32_t gUggUiActivityGen;
+ extern "C" volatile uint32_t gUggGpuActivityGen;
+ extern "C" volatile uint32_t gUggTouchActivityGen;
+ extern "C" volatile int gUggBattTempDeciC;
++extern "C" volatile uint32_t gUggDisplayOff;
+ 
+ SYSCTL_DECL(_kern_ugg);
+ static int gUggDieTempC = 35;
+@@ -224,7 +225,7 @@ ugg_tsens_init(vm_offset_t efuse)
+ 			p2 += t2_off[i];
+ 		}
+ 		int slope = 3200;
+-		if ((mode == 2u || mode == 6u) && p2 > p1 + 80 && p2 < p1 + 600) {
++		if ((mode == 2u || mode == 3u || mode == 6u) && p2 > p1 + 80 && p2 < p1 + 600) {
+ 			slope = (p2 - p1) * 1000 / 90;
+ 		}
+ 		if (p1 < 200 || p1 > 800) {
+@@ -288,12 +289,13 @@ ugg_dvfs_thread(void *arg __unused, wait_result_t wr __unused)
+ 	uint32_t last_ui = __atomic_load_n(&gUggUiActivityGen, __ATOMIC_RELAXED);
+ 	uint32_t last_gpu = __atomic_load_n(&gUggGpuActivityGen, __ATOMIC_RELAXED);
+ 	uint32_t last_touch = __atomic_load_n(&gUggTouchActivityGen, __ATOMIC_RELAXED);
+-	unsigned ticks = 0, idle_ticks = 0, boost_hold = 180; /* 45s initial boot burst */
++	unsigned ticks = 0, idle_ticks = 0, boost_hold = 900; /* 45s initial boot burst (50ms/tick) */
+ 	bool failed = false;
+-	IOLog("UGG DVFS: dynamic governor started (c1 806..%uMHz, c0 768..1094MHz, tsens=%u)\n",
++	IOLog("UGG DVFS: dynamic governor v89 started (50ms poll, c1 806..%uMHz, c0 768..1094MHz, tsens=%u)\n",
+ 	    (unsigned)max_l * 19200u / 1000u, gUggTsens.ready ? 1u : 0u);
+ 	for (;;) {
+-		IOSleep(250);
++		bool disp_off = __atomic_load_n(&gUggDisplayOff, __ATOMIC_RELAXED) != 0u;
++		IOSleep(disp_off ? 250 : 50);
+ 		ticks++;
+ 		bool tsens_ok = false;
+ 		int die_c = ugg_tsens_max_temp_c(&tsens_ok);
+@@ -305,14 +307,14 @@ ugg_dvfs_thread(void *arg __unused, wait_result_t wr __unused)
+ 		gUggDieTempC = die_c;
+ 		gUggBattTempOut = batt_dc;
+ 
+-		/* Thermal ceiling from both SoC TSENS and BQ27426 battery thermistor. */
++		/* MSM8940 thermal ceiling (Tjmax ~105C): stay at full boost through normal 55..75C active temps. */
+ 		uint32_t cap_c1 = (uint32_t)max_l;
+ 		uint32_t cap_c0 = 57u;
+-		if (die_c >= 75 || batt_dc >= 450) {
+-			cap_c1 = 48u; cap_c0 = 40u; /* ~921 / 768 MHz cool-down */
+-		} else if (die_c >= 65 || batt_dc >= 420) {
+-			cap_c1 = 57u; cap_c0 = 48u; /* ~1094 / 921 MHz */
+-		} else if (die_c >= 55 || batt_dc >= 390) {
++		if (die_c >= 90 || batt_dc >= 455) {
++			cap_c1 = 48u; cap_c0 = 40u; /* ~921 / 768 MHz hot cool-down */
++		} else if (die_c >= 83 || batt_dc >= 435) {
++			cap_c1 = 57u; cap_c0 = 48u; /* ~1094 / 921 MHz warm */
++		} else if (die_c >= 76 || batt_dc >= 415) {
+ 			if (cap_c1 > 63u) cap_c1 = 63u; /* ~1209 MHz */
+ 		}
+ 		gUggDvfsCapL = (int)cap_c1;
+@@ -325,28 +327,33 @@ ugg_dvfs_thread(void *arg __unused, wait_result_t wr __unused)
+ 		uint32_t d_touch = cur_touch - last_touch;
+ 		last_ui = cur_ui; last_gpu = cur_gpu; last_touch = cur_touch;
+ 
+-		if (d_touch > 0u || d_gpu >= 6u || d_ui >= 6u) {
+-			boost_hold = 6u; /* hold 1.5s burst */
++		if (disp_off) {
++			boost_hold = 0u;
++			idle_ticks = 200u;
++		} else if (d_touch > 0u || d_gpu >= 2u || d_ui >= 2u) {
++			boost_hold = 60u; /* hold 3.0s burst at 50ms/tick */
+ 			idle_ticks = 0u;
+ 		} else if (d_gpu > 0u || d_ui > 0u) {
+ 			idle_ticks = 0u;
+ 			if (boost_hold > 0u) boost_hold--;
+ 		} else {
+ 			if (boost_hold > 0u) boost_hold--;
+-			else if (idle_ticks < 1000u) idle_ticks++;
++			else if (idle_ticks < 2000u) idle_ticks++;
+ 		}
+ 
+ 		uint32_t want_c1, want_c0;
+-		if (boost_hold > 0u) {
++		if (disp_off) {
++			want_c1 = 42u; want_c0 = 40u; /* cool sleep idle */
++		} else if (boost_hold > 0u) {
+ 			want_c1 = (uint32_t)max_l;
+ 			want_c0 = 57u;
+-		} else if (idle_ticks < 8u) { /* active/recent UI (0..2s) */
++		} else if (idle_ticks < 40u) { /* active/recent UI (0..2s) */
+ 			want_c1 = 63u;
+ 			want_c0 = 57u;
+-		} else if (idle_ticks < 16u) { /* light idle (2..4s) */
++		} else if (idle_ticks < 100u) { /* light idle (2..5s) */
+ 			want_c1 = 57u;
+ 			want_c0 = 48u;
+-		} else { /* steady idle (>=4s): cool & low power */
++		} else { /* steady idle (>=5s): cool & low power */
+ 			want_c1 = 42u;
+ 			want_c0 = 40u;
+ 		}
+@@ -367,7 +374,7 @@ ugg_dvfs_thread(void *arg __unused, wait_result_t wr __unused)
+ 		}
+ 		if (gUggClkC1.ready) gUggC1Mhz = (int)(gUggClkC1.cur_l * 19200u / 1000u);
+ 		if (gUggClkC0.ready) gUggC0Mhz = (int)(gUggClkC0.cur_l * 19200u / 1000u);
+-		if ((ticks % 120u) == 0u) { /* every 30 s */
++		if ((ticks % (disp_off ? 120u : 600u)) == 0u) { /* every 30 s */
+ 			IOLog("UGG THERM: die=%dC(tsens=%u) batt=%d.%dC c1=%dMHz c0=%dMHz capL=%d\n",
+ 			    die_c, tsens_ok ? 1u : 0u, batt_dc / 10, batt_dc >= 0 ? (batt_dc % 10) : ((-batt_dc) % 10),
+ 			    gUggC1Mhz, gUggC0Mhz, gUggDvfsCapL);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index db0a9fc..bc4ec83 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -73,6 +73,8 @@ static AppleCLCD *sweet_cons_fb;
+ static AppleCLCD *gUggBLFB;
+ extern "C" volatile uint32_t gUggUiActivityGen;
+ volatile uint32_t gUggUiActivityGen;
++extern "C" volatile uint32_t gUggDisplayOff;
++volatile uint32_t gUggDisplayOff;
+ #endif
+ static void sweet_cons_show(void);
+ class OSDictionary;
+@@ -633,7 +635,7 @@ AppleCLCD::start(IOService *provider)
+ 	fBlTimer = NULL;
+ 	fBacklight = NULL;
+ 	fBlCall = NULL;
+-	fBlLevel = 200u;
++	fBlLevel = 220u;
+ 	fBlSent = ~0u;
+ 	{
+ 		int uggbl = 1;
+@@ -641,7 +643,7 @@ AppleCLCD::start(IOService *provider)
+ 		uint32_t lp = 1;
+ 		(void)PE_parse_boot_argn("uggbl_lp", &lp, sizeof(lp));
+ 		fDsiLP = lp ? 1u : 0u;
+-		uint32_t initLvl = 200u;
++		uint32_t initLvl = 220u;
+ 		if (PE_parse_boot_argn("uggbl_init", &initLvl, sizeof(initLvl))) {
+ 			if (initLvl < 1u) initLvl = 1u;
+ 			if (initLvl > 0xffu) initLvl = 0xffu;
+@@ -1580,14 +1582,33 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+ void
+ AppleCLCD::setPanelOn(bool on)
+ {
++#if defined(SANTONI)
++	__atomic_store_n(&gUggDisplayOff, on ? 0u : 1u, __ATOMIC_RELAXED);
++#endif
+ 	if (fDsi == NULL || fDsiBroken || fBlLock == NULL) {
+ 		return;
+ 	}
++#if defined(SANTONI)
++	uint8_t hdr[4] = { (uint8_t)(on ? 0x29 : 0x28), 0, 0x05, 0x80 };
++	IOLockLock(fBlLock);
++	if (!on) {
++		/* True LCD sleep: extinguish backlight LEDs first (DCS 0x51 0x00), then Display OFF (0x28). */
++		(void)dsiDcsShort(0x51u, 0x00u);
++	}
++	bool done = dsiSend(hdr, NULL, 0);
++	IOLockUnlock(fBlLock);
++	if (on) {
++		IOSleep(16); /* Wait 1 frame after DCS 0x29 before restoring backlight */
++	}
++	IOLog("UGG BL: panel display %s (bl=%s): %s\n", on ? "on" : "off",
++	    on ? "restore" : "0", done ? "done" : "NO DONE");
++#else
+ 	uint8_t hdr[4] = { (uint8_t)(on ? 0x29 : 0x28), 0, 0x05, 0x80 };
+ 	IOLockLock(fBlLock);
+ 	bool done = dsiSend(hdr, NULL, 0);
+ 	IOLockUnlock(fBlLock);
+ 	IOLog("SWEET FB: panel display %s: %s\n", on ? "on" : "off", done ? "done" : "NO DONE");
++#endif
+ }
+ 
+ void
+@@ -1649,9 +1670,13 @@ AppleCLCD::queueBacklightLevel(uint32_t level, bool updateBacklight)
+ 	if (updateBacklight && fBacklight != NULL) {
+ 		uint32_t target = level;
+ 		if (!fBacklight->fLinear) {
+-			uint32_t sq = level * 255u, r = 0;
+-			while ((r + 1u) * (r + 1u) <= sq) r++;
+-			target = r < 1u ? 1u : (r > 255u ? 255u : r);
++			uint32_t best = 1u;
++			for (uint32_t cand = 1u; cand <= 255u; cand++) {
++				uint32_t h = 28u + (uint32_t)(((uint64_t)cand * (uint64_t)(cand + 128u) * 227ull) / (255ull * 383ull));
++				if (h <= level) best = cand;
++				else break;
++			}
++			target = best;
+ 		}
+ 		if (fBacklight->fTarget != target) {
+ 			fBacklight->fTarget = target;
+@@ -1845,7 +1870,10 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 		uint32_t lvl = v < 1 ? 1u : ((uint32_t)v > maxLvl ? maxLvl : (uint32_t)v);
+ 		bool tgtChanged = (fTarget != lvl);
+ 		fTarget = lvl;
+-		uint32_t hw = fLinear ? lvl : (uint32_t)(((uint64_t)lvl * lvl) / maxLvl);
++		/* Smooth perceptual backlight curve with visible floor (min_hw=28..255). */
++		uint32_t hw = fLinear ? lvl :
++		    (28u + (uint32_t)(((uint64_t)lvl * (uint64_t)(lvl + 128u) * 227ull) / (255ull * 383ull)));
++		if (hw < 28u && !fLinear) hw = 28u;
+ 		if (hw < 1u) hw = 1u;
+ 		if (hw > maxLvl) hw = maxLvl;
+ 		if (tgtChanged) {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 23e1fca..d61733b 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -464,8 +464,8 @@ SweetHIDTouch::start(IOService *provider)
+ 	fLogicalH = 1280;
+ 	fOffX = 0;
+ 	fOffY = 0;
+-	fEdgeLR = 16;
+-	fEdgeTB = 24;
++	fEdgeLR = 10;
++	fEdgeTB = 14;
+ 	{
+ 		int edge_px = 0;
+ 		if (PE_parse_boot_argn("sweet_edge_px", &edge_px, sizeof(edge_px))) {
+@@ -491,7 +491,11 @@ SweetHIDTouch::start(IOService *provider)
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
++#if defined(ARM64_BOARD_CONFIG_SANTONI) || defined(SANTONI)
++	setProperty("SurfaceHeight", (unsigned long long)(122 << 16), 32);	/* UGG 5.5" 16:9 */
++#else
+ 	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
++#endif
+ 	__atomic_store_n(&gSweetTouch, this, __ATOMIC_RELEASE);
+ 	registerService();
+ 	IOLog("SWEET HID: touch registered (edge lr=%d tb=%d)\n", fEdgeLR, fEdgeTB);
