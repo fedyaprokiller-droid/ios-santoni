@@ -1,0 +1,61 @@
+Subject: [PATCH 0282] santoni: log and disarm inherited APSS watchdog
+
+LK/ABOOT can leave the MSM8937 APSS watchdog (qcom,wdt@b017000) armed
+while SWEET never pets it, which resets the SoC mid-boot with no panic
+message. Dump the inherited RST/EN/STS/BARK/BITE state from IOWatchdog
+start and disarm the timer.
+
+diff --git a/iokit/Kernel/arm/SweetWatchdog.cpp b/iokit/Kernel/arm/SweetWatchdog.cpp
+index 8f53742..1e1988e 100644
+--- a/iokit/Kernel/arm/SweetWatchdog.cpp
++++ b/iokit/Kernel/arm/SweetWatchdog.cpp
+@@ -34,6 +34,41 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOWatchdog, IOService);
+ 
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/*
++ * MSM8937 APSS watchdog (qcom,wdt@b017000): WDT0_RST 0x04, WDT0_EN 0x08,
++ * WDT0_STS 0x0c, WDT0_BARK_TIME 0x10, WDT0_BITE_TIME 0x14.
++ * ABOOT/LK may leave it armed; nobody pets it on SWEET, so a bite silently
++ * resets the SoC after a fixed timeout. Log the inherited state once and
++ * disarm it.
++ */
++#define SANTONI_WDT_PHYS 0x0b017000ULL
++
++static void
++santoni_wdt_disarm(void)
++{
++	vm_offset_t base = ml_io_map(SANTONI_WDT_PHYS, 0x1000);
++	if (base == 0) {
++		IOLog("SANTONI WDT: ml_io_map failed\n");
++		return;
++	}
++	volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)base;
++	uint32_t rst = w[0x04 / 4];
++	uint32_t en = w[0x08 / 4];
++	uint32_t sts = w[0x0c / 4];
++	uint32_t bark = w[0x10 / 4];
++	uint32_t bite = w[0x14 / 4];
++	IOLog("SANTONI WDT: pre RST=0x%x EN=0x%x STS=0x%x BARK=0x%x BITE=0x%x\n",
++	    rst, en, sts, bark, bite);
++	w[0x04 / 4] = 1;
++	__asm__ volatile("dsb sy" ::: "memory");
++	w[0x08 / 4] = 0;
++	__asm__ volatile("dsb sy" ::: "memory");
++	IOLog("SANTONI WDT: disarmed EN=0x%x STS=0x%x\n",
++	    w[0x08 / 4], w[0x0c / 4]);
++}
++
+ IOReturn
+ IOWatchdog::setProperties(__unused OSObject *properties)
+ {
+@@ -46,6 +81,7 @@ IOWatchdog::start(IOService *provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	santoni_wdt_disarm();
+ 	setProperty(kIOUserClientClassKey, "IOWatchdogUserClient");
+ 	setProperty("IOPMUPrimary", 1ULL, 32);
+ 	registerService();
