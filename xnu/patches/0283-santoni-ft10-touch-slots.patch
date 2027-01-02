@@ -1,0 +1,95 @@
+Subject: [PATCH 0283] santoni: parse all 10 FocalTech touch slots
+
+The DT declares focaltech,max-touch-number = 10 and the stock ft5x06_720p
+driver reads 3 + 10*6 bytes and parses every slot's event/id, trusting the
+status nibble only for zero-touch release. Our parser assumed five slots
+and returned "bad data" whenever the status nibble exceeded 5, dropping
+all touches. Accept up to 10 slots, break on the 0x0f empty-slot id, and
+log the first few raw headers for diagnosis.
+
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 6ee3969..86fe509 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -3998,8 +3998,10 @@ santoni_log_start(void)
+  * same).  This driver still never writes a PMIC register directly.
+  *
+  * Firmware identification, not the DT compatible, selects the format.
+- * Generic FT reports are 33 bytes at 0x00, with five 6-byte slots (UP
+- * slots are present even when the active count is zero). M06 command
++ * Generic FT reports start at 0x00; santoni's DT declares 10 touch slots
++ * (3 + 10*6 bytes), and the status nibble at +2 is only a hint: the stock
++ * ft5x06_720p driver reads all 10 slots and trusts each slot's event/id.
++ * M06 command
+  * 0xf9 returns the whole report in one read:
+  *   aa aa 1a | 2 bytes | 5 * {event/xhi, xlo, id/yhi, ylo} | xor crc
+  * Event 0 (down) carries bogus coordinates and is skipped, 1 is up and
+@@ -4022,6 +4024,7 @@ santoni_log_start(void)
+ #define FT5435_CMD_REPORT       0xf9
+ #define FT5435_REPORT_LEN       26
+ #define FT5435_MAX_POINTS       5
++#define FT5435_MAX_SLOTS        10
+ #define FT5435_EVENT_UP         1
+ #define FT5435_EVENT_CONTACT    2
+ #define FT5435_EVENT_RESERVED   3
+@@ -6268,16 +6271,19 @@ santoni_ft5435_identify(vm_offset_t tlmm)
+  *   -1  : I2C failure (stage/error recorded in santoni_i2c_diag)
+  *   -2  : invalid / unparseable packet
+  */
++static unsigned santoni_ft_hdr_logs;
++
+ static int
+ santoni_ft5435_read_points(vm_offset_t tlmm, struct santoni_touch_point *pts, int max_pts)
+ {
+-	uint8_t buf[33]; /* 3 + 5*6: include the entire fifth generic slot */
++	uint8_t buf[3 + FT5435_MAX_SLOTS * 6]; /* generic: 3-byte header + 10 6-byte slots */
+ 	if (!pts || max_pts < 0) return -2;
+ 	if (santoni_ft_version == SANTONI_FT_UNKNOWN &&
+ 	    !santoni_ft5435_identify(tlmm)) return -1;
+ 	bool m06 = santoni_ft_version == SANTONI_FT_M06;
+-	int slots = FT5435_MAX_POINTS;
++	int slots = FT5435_MAX_SLOTS;
+ 	if (m06) {
++		slots = FT5435_MAX_POINTS;
+ 		if (!santoni_ft5435_read(tlmm, FT5435_CMD_REPORT, buf, FT5435_REPORT_LEN))
+ 			return -1;
+ 		if (buf[0] != 0xaa || buf[1] != 0xaa ||
+@@ -6286,22 +6292,33 @@ santoni_ft5435_read_points(vm_offset_t tlmm, struct santoni_touch_point *pts, in
+ 		for (int i = 0; i < FT5435_REPORT_LEN - 1; i++) crc ^= buf[i];
+ 		if (crc != buf[FT5435_REPORT_LEN - 1]) return -2;
+ 	} else {
+-		/* Two-stage read: fetch 3-byte header first (0.4ms); only read active point slots. */
++		/* Two-stage read: fetch 3-byte header first (0.4ms); then read slots.
++		 * The status nibble is NOT a strict bound: the stock ft5x06_720p
++		 * driver ignores it except for zero-touch detection and parses every
++		 * slot by event/id. Read all 10 DT slots instead of rejecting. */
+ 		if (!santoni_ft5435_read(tlmm, 0x00, buf, 3)) return -1;
+ 		uint8_t td = buf[2] & 0x0fu;
+-		if (td == 0u || (td == 0x0fu && (buf[2] == 0xffu || buf[0] == 0x00u)))
++		if (td != 0u && santoni_ft_hdr_logs < 8) {
++			santoni_ft_hdr_logs++;
++			printf("SANTONI TOUCH: hdr %02x %02x %02x td=%u\n",
++			    buf[0], buf[1], buf[2], td);
++		}
++		if (td == 0u)
+ 			return 0;
+-		if (td > FT5435_MAX_POINTS) return -2;
+-		slots = (int)td;
++		slots = FT5435_MAX_SLOTS;
+ 		if (!santoni_ft5435_read(tlmm, 0x03, buf + 3, (size_t)slots * 6u)) return -1;
+ 	}
+ 	int n = 0;
+ 	for (int i = 0; i < slots && n < max_pts; i++) {
+ 		const uint8_t *p = buf + (m06 ? 5 + i * 4 : 3 + i * 6);
++		bool zero = (p[0] | p[1] | p[2] | p[3]) == 0;
++		if (!m06) zero = zero && (p[4] | p[5]) == 0;
++		if (zero) continue;
+ 		int ev = p[0] >> 6;
+ 		if (ev == FT5435_EVENT_RESERVED || (m06 && ev == 0)) continue;
+ 		int id = p[2] >> 4;
+-		if (id >= FT5435_MAX_POINTS) continue;
++		if (id >= 0x0f) break;
++		if (id >= FT5435_MAX_SLOTS) continue;
+ 		int x = ((p[0] & 0x0f) << 8) | p[1];
+ 		int y = ((p[2] & 0x0f) << 8) | p[3];
+ 		pts[n].id = id;

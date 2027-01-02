@@ -13,7 +13,7 @@ index 8f53742..1e1988e 100644
  
  OSDefineMetaClassAndStructors(IOWatchdog, IOService);
  
-+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
 +/*
 + * MSM8937 APSS watchdog (qcom,wdt@b017000): WDT0_RST 0x04, WDT0_EN 0x08,
