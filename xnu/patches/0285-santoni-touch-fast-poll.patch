@@ -1,0 +1,57 @@
+Subject: [PATCH 0285] santoni: fast touch/key polling and transition logging
+
+Poll the generic FocalTech report every loop iteration (~5 ms idle, ~3 ms
+while touching) instead of a 30 ms fallback, so short taps on the virtual
+capacitive keys (including the right BACK button) are not missed. Count only
+real touch/key transitions in the reports counter and log the first 200.
+
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 3d7d89d..414d596 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -6784,7 +6784,7 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 		} else if (last_rc == -1) {
+ 			poll_now = touching || int_latched || (tick % 50) == 0;
+ 		} else {
+-			poll_now = int_low || int_latched || touching || (tick % 3) == 0;
++			poll_now = true;
+ 		}
+ 		if (poll_now) {
+ 			struct santoni_touch_point pts[10];
+@@ -6798,7 +6798,6 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 			}
+ 			last_rc = npts;
+ 			if (npts >= 0) {
+-				reports++;
+ 				bool seen[10] = {false};
+ 				bool vseen[4] = {false};
+ 				for (int i = 0; i < npts; i++) {
+@@ -6808,6 +6807,7 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 						vseen[k] = true;
+ 						if (down != vkey_active[k]) {
+ 							vkey_active[k] = down;
++							reports++;
+ 							printf("SANTONI TOUCH: vkey %s %s "
+ 							    "(x=%d y=%d)\n",
+ 							    k == 1 ? "MENU" :
+@@ -6830,7 +6830,8 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 					__atomic_fetch_add(&gUggTouchActivityGen, 1u, __ATOMIC_RELAXED);
+ 					if (down != active[id]) {
+ 						active[id] = down;
+-						if (reports <= 30) {
++						reports++;
++						if (reports <= 200) {
+ 							printf("SANTONI TOUCH: "
+ 							    "id=%d %s x=%d "
+ 							    "y=%d\n", id,
+@@ -6890,8 +6891,8 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 			    santoni_ft_last_n, nack, bad, reports);
+ 		}
+ 
+-		/* 5 ms (~190 Hz) while touching/latched; 10 ms ultra-low-overhead latch check when idle. */
+-		delay_for_interval((touching || int_low || int_latched) ? 5u : 10u, NSEC_PER_MSEC);
++		/* Poll the controller every iteration: ~5 ms idle, ~3 ms while touching. */
++		delay_for_interval((touching || int_low || int_latched) ? 3u : 5u, NSEC_PER_MSEC);
+ 	}
+ }
+ 
