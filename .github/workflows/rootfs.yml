@@ -16,7 +16,7 @@ on:
         default: true
       runner:
         description: Linux runner label
-        default: "ubuntu-latest"
+        default: "ubuntu-24.04"
 
 permissions:
   contents: read
@@ -33,7 +33,7 @@ concurrency:
 
 jobs:
   rootfs:
-    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -67,7 +67,7 @@ jobs:
           set -euo pipefail
           cd "$WORK"
           git clone --recursive --depth 1 https://github.com/sgan81/apfs-fuse.git
-          cmake -S apfs-fuse -B apfs-fuse/build -DCMAKE_BUILD_TYPE=Release
+          cmake -S apfs-fuse -B apfs-fuse/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build apfs-fuse/build -j"$(nproc)"
           APFS=$(find apfs-fuse/build -maxdepth 3 -type f -name apfs-fuse -perm -u+x | head -1)
           test -n "$APFS"
