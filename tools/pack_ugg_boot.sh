@@ -9,7 +9,7 @@
 #     --out ./ugg-ios-boot.img \
 #     [--cpus 4|8] [--mem-mb 640|1024|1664] [--hz 30|45|60] [--log] [--verbose] \
 #     [--gpu-mode 0|1|2|3] [--gpu-fw /path/to/fw_dir_or_sgpua505.bin] \
-#     [--gpu-render] [--gpu-ui-copy] [--gpu-renderer] [--extra-args "..."]
+#     [--gpu-render] [--gpu-ui-copy] [--gpu-renderer] [--iphone8] [--extra-args "..."]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -27,6 +27,7 @@ GPU_FW=""
 GPU_RENDER=0
 GPU_UI_COPY=0
 GPU_RENDERER=0
+IPHONE8=0
 EXTRA_ARGS=""
 
 while [[ $# -gt 0 ]]; do
@@ -45,6 +46,7 @@ while [[ $# -gt 0 ]]; do
         --gpu-render)   GPU_RENDER=1; shift ;;
         --gpu-ui-copy)  GPU_UI_COPY=1; GPU_RENDER=1; shift ;;
         --gpu-renderer) GPU_RENDERER=1; GPU_RENDER=1; shift ;;
+        --iphone8)      IPHONE8=1; shift ;;
         --extra-args)   EXTRA_ARGS="$2"; shift 2 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -71,7 +73,7 @@ if [[ "$GPU_MODE" -ge 1 && -z "$GPU_FW" ]]; then
 fi
 
 OUT="$(realpath -m "$OUT")"
-CMDLINE="debug=0x14e serial=3 disable_kprintf_output=0 sweetfb_native=1 sweetfb_noconsole=${NOCONSOLE} sweetfb_hz=${FB_HZ} sweetlog=${SWEETLOG} sweetfb_stayon=1 sweethidtest=0 santonirpm=0 santoni_varfix=1 cpus=${CPUS} sweetcpufreq=0 sweetbattery=0 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 wdt=-1 wdt_test=no_user_checkin ignition_level=1 -v keepsyms=1 santoni"
+CMDLINE="debug=0x14e serial=3 disable_kprintf_output=0 sweetfb_native=1 sweetfb_noconsole=${NOCONSOLE} sweetfb_hz=${FB_HZ} sweetlog=${SWEETLOG} sweetfb_stayon=1 sweethidtest=0 santonirpm=1 santoni_varfix=1 cpus=${CPUS} sweetcpufreq=0 sweetbattery=0 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 wdt=-1 wdt_test=no_user_checkin ignition_level=1 -v keepsyms=1 santoni"
 
 if [[ "$GPU_MODE" -ge 1 ]]; then
     CMDLINE+=" santonigpu=${GPU_MODE}"
@@ -112,7 +114,9 @@ if [[ ! -f "$REPO/shim/out/Image" || ! -f "$REPO/shim/out/init.macho" ]]; then
 fi
 
 cd "$REPO/shim"
-python3 ../tools/mkadt.py out/ugg.adt --native
+ADT_ARGS="--native"
+if [[ "$IPHONE8" -eq 1 ]]; then ADT_ARGS+=" --iphone8"; fi
+python3 ../tools/mkadt.py out/ugg.adt $ADT_ARGS
 
 if [[ "$MEM_MB" -ne 640 ]]; then
     python3 - "$MEM_MB" "$REPO/tools" <<'PYEOF'

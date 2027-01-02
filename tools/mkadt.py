@@ -38,6 +38,7 @@ BOOT_MANIFEST_HASH = hashlib.sha384(b'santoni boot manifest').digest()
 #   tools/remotezip.py URL DeviceTree.d22ap.im4p DIR
 #   ipsw img4 im4p extract DIR/Firmware/all_flash/DeviceTree.d22ap.im4p -o d22ap.adt
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-x/d22ap.adt')
+D20AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-8/d20ap.adt')
 
 
 def d22ap_product(path=D22AP_ADT):
@@ -64,7 +65,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, native=False, iphone8=False, mem_mb=None, low_base=0, low_mb=0):
+def build(seed=None, qemu=False, native=False, iphone8=False, d20ap=False, mem_mb=None, low_base=0, low_mb=0):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base = PHYS_BASE
     mem_size = (mem_mb * 1024 * 1024) if mem_mb is not None else MEM_SIZE
@@ -192,8 +193,8 @@ def build(seed=None, qemu=False, native=False, iphone8=False, mem_mb=None, low_b
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(828 if iphone8 else (720 if native else 1125))),
-            ('canvas-height', u32(1792 if iphone8 else (1280 if native else 2436))),
+            ('canvas-width', u32(720 if native else (828 if iphone8 else (750 if d20ap else 1125)))),
+            ('canvas-height', u32(1280 if native else (1792 if iphone8 else (1334 if d20ap else 2436)))),
         ])])
 
     fbcon = node('sweet-fbcon', [
@@ -232,11 +233,11 @@ def build(seed=None, qemu=False, native=False, iphone8=False, mem_mb=None, low_b
     buttons = node('buttons', [
         ph(),
         ('button-names', cstr('volup') + cstr('voldown') + cstr('hold')),
-        ('home-button-type', u32(2)),
+        ('home-button-type', u32(1 if d20ap else 2)),
         ('opposed-power-vol-buttons', u32(1)),
     ])
 
-    product_props = d22ap_product()
+    product_props = d22ap_product(D20AP_ADT if d20ap else D22AP_ADT)
     # Our framebuffer is sRGB 8-bit. With the iPhone X's 'P3' MobileGestalt says
     # HasExtendedColorDisplay and WebKit renders page tiles into 10-bit surfaces
     # ('w30r', 'b3a8') that this kernel does not provide: Safari pages stay blank.
@@ -247,12 +248,14 @@ def build(seed=None, qemu=False, native=False, iphone8=False, mem_mb=None, low_b
     # Identity of the iPhone X whose userland runs here: compatible[0] is
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
     # (iPhone10,3). 'xiaomi,santoni' and qcom,msm8937 match our target silicon.
+    identity = (('D20AP', 'iPhone10,1', 'D20', 'D20AP') if d20ap
+                else ('D22AP', 'iPhone10,3', 'D22', 'D22AP'))
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,santoni') + cstr('xiaomi,sweet') + cstr('qcom,msm8937') + cstr('AppleARM')),
-        ('model', cstr('iPhone10,3')),
-        ('target-type', cstr('D22')),
-        ('target-sub-type', cstr('D22AP')),
+        ('compatible', cstr(identity[0]) + cstr(identity[1]) + cstr('xiaomi,santoni') + cstr('xiaomi,sweet') + cstr('qcom,msm8937') + cstr('AppleARM')),
+        ('model', cstr(identity[1])),
+        ('target-type', cstr(identity[2])),
+        ('target-sub-type', cstr(identity[3])),
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
@@ -261,7 +264,7 @@ def build(seed=None, qemu=False, native=False, iphone8=False, mem_mb=None, low_b
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        print("Usage: mkadt.py OUT.adt [--dump] [--qemu] [--native] [--750p] [--mem-mb N] [--lowdram HEX:MB]", file=sys.stderr)
+        print("Usage: mkadt.py OUT.adt [--dump] [--qemu] [--native] [--750p] [--iphone8] [--mem-mb N] [--lowdram HEX:MB]", file=sys.stderr)
         sys.exit(1)
     mem_mb = None
     low_base, low_mb = 0, 0
@@ -276,7 +279,7 @@ if __name__ == '__main__':
         else:
             i += 1
     root = build(qemu='--qemu' in argv, native='--native' in argv, iphone8='--750p' in argv,
-                 mem_mb=mem_mb, low_base=low_base, low_mb=low_mb)
+                 d20ap='--iphone8' in argv, mem_mb=mem_mb, low_base=low_base, low_mb=low_mb)
     blob = adt.serialize(root)
     out_path = sys.argv[1]
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
