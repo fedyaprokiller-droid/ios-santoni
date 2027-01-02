@@ -430,7 +430,7 @@ jobs:
   graphics_userspace:
     if: ${{ inputs.userspace_only == 'true' || inputs.userspace_only == 'mesa' || inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
-    timeout-minutes: 45
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - name: Select the tested Xcode toolchain
@@ -467,8 +467,15 @@ jobs:
         run: python3 tools/build_santoni_graphics_mesa_adapter.py --mesa out/mesa-a505 --output out/graphics-mesa-adapter
       - name: Install pinned Mesa build generators
         if: ${{ inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install ninja bison flex llvm
+          for tool in ninja bison flex llvm; do
+            brew list --formula "$tool" >/dev/null 2>&1 || brew install "$tool"
+          done
           python3 -m venv out/mesa-build-venv
           out/mesa-build-venv/bin/python -m pip install meson==1.7.2 Mako==1.3.9 PyYAML==6.0.2 packaging==25.0
       - name: Check serialized Mesa libdrm and frontend contracts
