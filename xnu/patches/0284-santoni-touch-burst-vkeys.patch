@@ -1,0 +1,211 @@
+Subject: [PATCH 0284] santoni: full-burst touch reports, virtual keys, touch diag
+
+Read the generic FocalTech report as one 63-byte I2C burst from 0x00 like
+the Linux focaltech_core/stock ft5x06_720p drivers, instead of splitting the
+3-byte header and 60-byte slots. Log raw report headers when they change.
+
+Parse the DT gen-vkey1 virtual capacitive keys sent by the controller as
+points with y >= 1900 (raw y=2000, x=180/540/900 -> left MENU, centre
+HOMEPAGE, right BACK). Deliver the centre Home key through sweet_hid_key(3)
+and log all three keys. Add a periodic touch/int diagnostic line.
+
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 86fe509..3d7d89d 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -6209,6 +6209,7 @@ struct santoni_touch_point {
+ 	int id;
+ 	int x, y;
+ 	bool down;
++	int key;	/* 0 touch, 1 MENU (left), 2 HOME (centre), 3 BACK (right) */
+ };
+ 
+ enum santoni_ft_version {
+@@ -6271,7 +6272,10 @@ santoni_ft5435_identify(vm_offset_t tlmm)
+  *   -1  : I2C failure (stage/error recorded in santoni_i2c_diag)
+  *   -2  : invalid / unparseable packet
+  */
+-static unsigned santoni_ft_hdr_logs;
++static uint8_t santoni_ft_last_hdr[3];
++static unsigned santoni_ft_hdr_changes;
++static unsigned santoni_ft_last_td;
++static int santoni_ft_last_n;
+ 
+ static int
+ santoni_ft5435_read_points(vm_offset_t tlmm, struct santoni_touch_point *pts, int max_pts)
+@@ -6292,21 +6296,26 @@ santoni_ft5435_read_points(vm_offset_t tlmm, struct santoni_touch_point *pts, in
+ 		for (int i = 0; i < FT5435_REPORT_LEN - 1; i++) crc ^= buf[i];
+ 		if (crc != buf[FT5435_REPORT_LEN - 1]) return -2;
+ 	} else {
+-		/* Two-stage read: fetch 3-byte header first (0.4ms); then read slots.
+-		 * The status nibble is NOT a strict bound: the stock ft5x06_720p
+-		 * driver ignores it except for zero-touch detection and parses every
+-		 * slot by event/id. Read all 10 DT slots instead of rejecting. */
+-		if (!santoni_ft5435_read(tlmm, 0x00, buf, 3)) return -1;
++		/* Linux focaltech_core (use-old-touchdata-reading-behavior) and the
++		 * stock ft5x06_720p driver read the whole 3 + 10*6 byte report in
++		 * one I2C transaction from 0x00. Split header/slot reads returned
++		 * 00 ff ff on this controller, so keep the canonical burst. */
++		size_t blen = 3u + FT5435_MAX_SLOTS * 6u;
++		if (!santoni_ft5435_read(tlmm, 0x00, buf, blen)) return -1;
+ 		uint8_t td = buf[2] & 0x0fu;
+-		if (td != 0u && santoni_ft_hdr_logs < 8) {
+-			santoni_ft_hdr_logs++;
+-			printf("SANTONI TOUCH: hdr %02x %02x %02x td=%u\n",
+-			    buf[0], buf[1], buf[2], td);
++		santoni_ft_last_td = td;
++		if (memcmp(buf, santoni_ft_last_hdr, 3) != 0) {
++			memcpy(santoni_ft_last_hdr, buf, 3);
++			if (santoni_ft_hdr_changes < 64u) {
++				santoni_ft_hdr_changes++;
++				printf("SANTONI TOUCH: buf %02x %02x %02x "
++				    "%02x %02x %02x %02x %02x %02x %02x "
++				    "%02x %02x td=%u\n",
++				    buf[0], buf[1], buf[2], buf[3], buf[4],
++				    buf[5], buf[6], buf[7], buf[8], buf[9],
++				    buf[10], buf[11], td);
++			}
+ 		}
+-		if (td == 0u)
+-			return 0;
+-		slots = FT5435_MAX_SLOTS;
+-		if (!santoni_ft5435_read(tlmm, 0x03, buf + 3, (size_t)slots * 6u)) return -1;
+ 	}
+ 	int n = 0;
+ 	for (int i = 0; i < slots && n < max_pts; i++) {
+@@ -6322,11 +6331,32 @@ santoni_ft5435_read_points(vm_offset_t tlmm, struct santoni_touch_point *pts, in
+ 		int x = ((p[0] & 0x0f) << 8) | p[1];
+ 		int y = ((p[2] & 0x0f) << 8) | p[3];
+ 		pts[n].id = id;
++		pts[n].key = 0;
++		if (!m06 && y >= 1900) {
++			/* FocalTech virtual capacitive keys (DT gen-vkey1, label
++			 * ft5x06_720p): raw y=2000, raw x=180/540/900. The stock
++			 * driver remaps those to x=150/360/580 and Android uses
++			 * zones x<240 MENU, x<480 HOME, else BACK. */
++			int key = 0;
++			if (x == 180) key = 1;		/* left: KEY_MENU */
++			else if (x == 540) key = 2;	/* mid: KEY_HOMEPAGE */
++			else if (x == 900) key = 3;	/* right: KEY_BACK */
++			else if (x < 240) key = 1;
++			else if (x < 480) key = 2;
++			pts[n].key = key;
++			pts[n].id = -1;
++			pts[n].x = x;
++			pts[n].y = y;
++			pts[n].down = ev != FT5435_EVENT_UP;
++			if (key) n++;
++			continue;
++		}
+ 		pts[n].x = santoni_ft_version == SANTONI_FT_EV ? y : x;
+ 		pts[n].y = santoni_ft_version == SANTONI_FT_EV ? x : y;
+ 		pts[n].down = ev != FT5435_EVENT_UP;
+ 		n++;
+ 	}
++	santoni_ft_last_n = n;
+ 	return n;
+ }
+ 
+@@ -6635,6 +6665,7 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 
+ 	santoni_gt9xx_addr = 0;
+ 	struct santoni_touch_point probe[10];
++	memset(probe, 0, sizeof(probe));
+ 	int prc = santoni_ft5435_read_points(tlmm, probe, 10);
+ 	const char *ft_err = santoni_i2c_diag.error;
+ 	const char *ft_stage = santoni_i2c_diag.stage;
+@@ -6661,6 +6692,7 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 	int last_rc = prc;
+ 
+ 	bool active[10] = {false};
++	bool vkey_active[4] = {false};
+ 	int last_x[10] = {0};
+ 	int last_y[10] = {0};
+ 	unsigned int tick = 0, nack = 0, bad = 0, reports = 0;
+@@ -6725,6 +6757,12 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 					sweet_hid_touch(id, 0, last_x[id], last_y[id]);
+ 				}
+ 			}
++			for (int k = 1; k <= 3; k++) {
++				if (vkey_active[k]) {
++					vkey_active[k] = false;
++					if (k == 2) sweet_hid_key(3, 0);
++				}
++			}
+ 			delay_for_interval(50, NSEC_PER_MSEC);
+ 			continue;
+ 		}
+@@ -6746,10 +6784,11 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 		} else if (last_rc == -1) {
+ 			poll_now = touching || int_latched || (tick % 50) == 0;
+ 		} else {
+-			poll_now = int_low || int_latched || touching || (tick % 10) == 0;
++			poll_now = int_low || int_latched || touching || (tick % 3) == 0;
+ 		}
+ 		if (poll_now) {
+ 			struct santoni_touch_point pts[10];
++			memset(pts, 0, sizeof(pts));
+ 			int npts = santoni_gt9xx_addr
+ 			    ? santoni_gt9xx_read_points(tlmm, pts, 10)
+ 			    : santoni_ft5435_read_points(tlmm, pts, 10);
+@@ -6761,7 +6800,25 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 			if (npts >= 0) {
+ 				reports++;
+ 				bool seen[10] = {false};
++				bool vseen[4] = {false};
+ 				for (int i = 0; i < npts; i++) {
++					int k = pts[i].key;
++					if (k >= 1 && k <= 3) {
++						bool down = pts[i].down;
++						vseen[k] = true;
++						if (down != vkey_active[k]) {
++							vkey_active[k] = down;
++							printf("SANTONI TOUCH: vkey %s %s "
++							    "(x=%d y=%d)\n",
++							    k == 1 ? "MENU" :
++							    k == 2 ? "HOME" : "BACK",
++							    down ? "down" : "up",
++							    pts[i].x, pts[i].y);
++							if (k == 2)
++								sweet_hid_key(3, down ? 1 : 0);
++						}
++						continue;
++					}
+ 					int id = pts[i].id;
+ 					if (id < 0 || id >= 10) continue;
+ 					seen[id] = true;
+@@ -6796,6 +6853,16 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 						    last_x[id], last_y[id]);
+ 					}
+ 				}
++				for (int k = 1; k <= 3; k++) {
++					if (vkey_active[k] && !vseen[k]) {
++						vkey_active[k] = false;
++						printf("SANTONI TOUCH: vkey %s up "
++						    "(released)\n",
++						    k == 1 ? "MENU" :
++						    k == 2 ? "HOME" : "BACK");
++						if (k == 2) sweet_hid_key(3, 0);
++					}
++				}
+ 			} else if (npts == -1) {
+ 				nack++;
+ 				if (nack <= 5 || (nack % 500) == 0) {
+@@ -6812,6 +6879,17 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 			}
+ 		}
+ 
++		if ((tick % 300u) == 0u) {
++			printf("SANTONI TOUCH: diag tick=%u int=%d latched=%d "
++			    "rc=%d hdr=%02x %02x %02x td=%u n=%d "
++			    "nack=%u bad=%u rep=%u\n",
++			    tick, tlmm_gpio_get(tlmm, PIN_TOUCH_INT),
++			    ((*int_sts) & 1u) != 0u, last_rc,
++			    santoni_ft_last_hdr[0], santoni_ft_last_hdr[1],
++			    santoni_ft_last_hdr[2], santoni_ft_last_td,
++			    santoni_ft_last_n, nack, bad, reports);
++		}
++
+ 		/* 5 ms (~190 Hz) while touching/latched; 10 ms ultra-low-overhead latch check when idle. */
+ 		delay_for_interval((touching || int_low || int_latched) ? 5u : 10u, NSEC_PER_MSEC);
+ 	}
